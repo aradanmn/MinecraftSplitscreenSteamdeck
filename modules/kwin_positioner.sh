@@ -31,6 +31,8 @@ set -euo pipefail
 #   kwin_positioner_available            -> 0 if KWin scripting is reachable
 #   kwin_place_windows "PID X Y W H" ... -> place each (pid -> cell) via frameGeometry
 #   kwin_set_noborder <pid>              -> strip title bar/border once (at spawn)
+#   kwin_window_owner_pids <pid>...      -> print which pids own a KWin-managed
+#                                           window (Wayland or X11); 1 if none/unknown
 #
 # Globals CONSUMED: MCSS_HELPER_DIR (from runtime_context.sh's
 #   mcss_resolve_paths — the 0700 dir generated placement/noborder scripts are
@@ -45,6 +47,7 @@ set -euo pipefail
 #          `[kwin_positioner]` prefix.
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.5 2026-12-16  kwin_window_owner_pids: KWin-side window query (Wayland)
 #   v1.4 2026-08-01  #98 item 1: set -euo pipefail (last runtime module without it)
 #   v1.3 2026-07-09  #45: generated scripts move to $MCSS_HELPER_DIR (N6/N7)
 #   v1.2 2026-07-01  v1.1 batch: env guard, nested-session teardown, audits
@@ -57,6 +60,14 @@ set -euo pipefail
 # it here is idempotent and makes standalone sourcing (kwin-place-test) behave
 # like the launcher prologue.
 source "$(dirname "${BASH_SOURCE[0]}")/runtime_context.sh"
+
+# kwin_window_owner_pids readback bound: 10 x 0.1 s = 1 s at most per query.
+# Guarded like the other modules' constants (modules are re-sourceable).
+if [[ -z "${_KWIN_POSITIONER_CONSTANTS_LOCKED:-}" ]]; then
+    readonly KWIN_QUERY_READBACK_TRIES=10
+    readonly KWIN_QUERY_READBACK_INTERVAL_S=0.1
+    _KWIN_POSITIONER_CONSTANTS_LOCKED=1   # process-local — NOT exported
+fi
 
 # kwin_qdbus: qdbus wrapper — prefer the Qt6 build (Plasma 6).
 # Inputs: $@ — forwarded verbatim to qdbus6/qdbus
@@ -309,4 +320,83 @@ KWINJS
     kwin_qdbus org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "$name" >/dev/null 2>&1
     rm -f "$jsfile"
     return 0
+}
+
+# kwin_window_owner_pids: Ask KWin which of the given PIDs own a normal managed
+# window. A Query (no side effect on any window): it is how the launcher sees a
+# NATIVE Wayland game window, which dex/X11 cannot (GLFW 3.4, shipped with LWJGL
+# 3.4.x, opens Wayland windows whenever WAYLAND_DISPLAY is set). KWin manages
+# X11 and Wayland windows alike, so a match says "the window exists", not which
+# protocol it speaks.
+# KWin scripts cannot return a value over D-Bus, so the one-shot script print()s
+# one line tagged with its unique plugin name and we read that line back from
+# the journal (KWin's print() lands there as SYSLOG_IDENTIFIER=kwin_wayland).
+# Fail open (PRINCIPLES #5): KWin unreachable, loadScript failure or no
+# readback line → return 1 ("don't know"), never a guess.
+# Inputs:
+#   $@ — candidate PIDs (non-integers are skipped)
+#   Globals: MCSS_HELPER_DIR (read, via mcss_resolve_paths)
+# Outputs:
+#   stdout — the subset of the given PIDs that own a window, one per line
+#   return — 0 if at least one matched, 1 otherwise (including "unknown")
+#   side effects — writes+deletes a generated .js file under MCSS_HELPER_DIR
+kwin_window_owner_pids() {
+    local pids_js="" p
+    for p in "$@"; do
+        [[ "$p" =~ ^[0-9]+$ ]] && pids_js+="${p},"
+    done
+    [[ -z "$pids_js" ]] && return 1
+    pids_js="[${pids_js%,}]"
+    _kwin_import_session_env || return 1
+
+    local name jsfile
+    mcss_resolve_paths   # #45/N7: same rationale as kwin_place_windows
+    jsfile=$(mktemp "$MCSS_HELPER_DIR/mcss_query_XXXXXX.js") || return 1
+    name="$(basename "$jsfile" .js)"
+    cat > "$jsfile" <<KWINJS
+(function () {
+    var want = ${pids_js};
+    var wins = (typeof workspace.windowList === "function") ? workspace.windowList() : workspace.clientList();
+    var found = [];
+    for (var i = 0; i < wins.length; i++) {
+        var w = wins[i];
+        if (!w || want.indexOf(w.pid) === -1) continue;
+        if (w.specialWindow || w.desktopWindow || w.dock) continue;
+        if (found.indexOf(w.pid) === -1) found.push(w.pid);
+    }
+    print("[kwin_query] ${name} pids=" + found.join(","));
+})();
+KWINJS
+    local since id
+    since=$(( $(date +%s) - 1 ))
+    id=$(kwin_qdbus org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$jsfile" "$name" 2>/dev/null)
+    id="${id//[$'\t\r\n ']/}"
+    if ! [[ "$id" =~ ^[0-9]+$ ]]; then
+        rm -f "$jsfile"
+        return 1
+    fi
+    kwin_qdbus org.kde.KWin "/Scripting/Script${id}" org.kde.kwin.Script.run >/dev/null 2>&1 \
+        || kwin_qdbus org.kde.KWin "/${id}" org.kde.kwin.Script.run >/dev/null 2>&1
+    sleep 0.2
+    kwin_qdbus org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "$name" >/dev/null 2>&1
+    rm -f "$jsfile"
+
+    # Bounded readback (PRINCIPLES #6): the journal can lag the print by a moment.
+    local line="" tries
+    for (( tries = 0; tries < KWIN_QUERY_READBACK_TRIES; tries++ )); do
+        line=$(journalctl -q -o cat --since "@${since}" SYSLOG_IDENTIFIER=kwin_wayland 2>/dev/null \
+                   | grep -F "[kwin_query] ${name} pids=" | tail -1 || true)
+        [[ -n "$line" ]] && break
+        sleep "$KWIN_QUERY_READBACK_INTERVAL_S"
+    done
+    [[ -z "$line" ]] && return 1
+    local list="${line##*pids=}" out=0
+    local -a matched=()
+    IFS=',' read -r -a matched <<< "$list"
+    for p in "${matched[@]}"; do
+        [[ "$p" =~ ^[0-9]+$ ]] || continue
+        echo "$p"
+        out=1
+    done
+    (( out == 1 ))
 }

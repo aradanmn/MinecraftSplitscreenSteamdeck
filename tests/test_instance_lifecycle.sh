@@ -9,7 +9,7 @@ set -euo pipefail
 # Run: bash tests/test_instance_lifecycle.sh
 # =============================================================================
 
-readonly TEST_TOTAL=16
+readonly TEST_TOTAL=20
 
 # Fixture PIDs for the T4.5/T4.8 state files. teardown_instance sends
 # process-GROUP kills — kill -TERM "-${bwrap_pid}", then kill -KILL
@@ -594,9 +594,93 @@ test_t4_17() {
     fi
 }
 
+
+# =============================================================================
+# T4.18-T4.21 — MCSS_KWIN_WINDOW_DETECT: _poll_for_window asks KWin for a NATIVE
+# Wayland window (GLFW 3.4 / LWJGL 3.4.x), which dex/X11 can never see. Seen on a
+# Steam Machine 2026-12-16: the poll ran its full 120 s, so the game window sat
+# at its default size for two minutes before the KWin-by-PID placement ran.
+# Mutation checks: drop the strategy-3 block → T4.18/T4.20 fail; ignore the flag
+# → T4.19 fails; treat an unknown KWin answer as a match → T4.21 fails.
+# sleep is stubbed so the full-timeout cases run instantly.
+# =============================================================================
+_t4_kwin_poll() {   # $1 flag, $2 kwin answer (pid|none|unknown), $3 dex-after-kwin wid
+    local tmpdir="$1" flag="$2" kwin_answer="$3" dex_wid="$4"
+    (
+        sleep() { :; }
+        dex_set_name() { :; }
+        _collect_slot_pids() { echo "$FIXTURE_JAVA_PID_1"; }
+        kwin_positioner_available() { return 0; }
+        dex_search() {
+            echo x >> "$tmpdir/dex.calls"
+            [[ -f "$tmpdir/kwin.calls" && -n "$dex_wid" && "$1" == "--pid" ]] && echo "$dex_wid"
+            return 0
+        }
+        kwin_window_owner_pids() {
+            echo x >> "$tmpdir/kwin.calls"
+            case "$kwin_answer" in
+                none|unknown) return 1 ;;
+                *)            echo "$kwin_answer"; return 0 ;;
+            esac
+        }
+        MCSS_KWIN_WINDOW_DETECT="$flag"
+        _poll_for_window 1 2>/dev/null
+    )
+}
+
+test_t4_18() {
+    local tmpdir; tmpdir=$(mktemp -d); trap 'rm -rf "$tmpdir"' RETURN
+    local out rc=0
+    out=$(_t4_kwin_poll "$tmpdir" 1 "$FIXTURE_JAVA_PID_1" "") || rc=$?
+    local dex_calls; dex_calls=$(wc -l < "$tmpdir/dex.calls")
+    if (( rc == 0 )) && [[ -z "$out" ]] && [[ -s "$tmpdir/kwin.calls" ]] \
+            && (( dex_calls < INSTANCE_LIFECYCLE_WINDOW_POLL_ITERS )); then
+        _pass "T4.18 — Wayland window found via KWin: success, no wid, well before the timeout"
+    else
+        _fail "T4.18" "rc=$rc out='$out' kwin_calls=$(wc -l < "$tmpdir/kwin.calls" 2>/dev/null || echo 0) dex_calls=$dex_calls"
+    fi
+}
+
+test_t4_19() {
+    local tmpdir; tmpdir=$(mktemp -d); trap 'rm -rf "$tmpdir"' RETURN
+    local out rc=0
+    out=$(_t4_kwin_poll "$tmpdir" 0 "$FIXTURE_JAVA_PID_1" "") || rc=$?
+    if (( rc == 1 )) && [[ -z "$out" ]] && [[ ! -e "$tmpdir/kwin.calls" ]]; then
+        _pass "T4.19 — flag off: KWin never asked, old timeout behaviour unchanged"
+    else
+        _fail "T4.19" "rc=$rc out='$out' kwin_called=$([[ -e "$tmpdir/kwin.calls" ]] && echo yes || echo no)"
+    fi
+}
+
+test_t4_20() {
+    local tmpdir; tmpdir=$(mktemp -d); trap 'rm -rf "$tmpdir"' RETURN
+    local out rc=0
+    out=$(_t4_kwin_poll "$tmpdir" 1 "$FIXTURE_JAVA_PID_1" "4242") || rc=$?
+    if (( rc == 0 )) && [[ "$out" == "4242" ]]; then
+        _pass "T4.20 — KWin match re-checks dex: an X11 window keeps its wid (override_redirect path)"
+    else
+        _fail "T4.20" "rc=$rc out='$out' (want the dex wid 4242)"
+    fi
+}
+
+test_t4_21() {
+    local tmpdir; tmpdir=$(mktemp -d); trap 'rm -rf "$tmpdir"' RETURN
+    local out rc=0
+    out=$(_t4_kwin_poll "$tmpdir" 1 unknown "") || rc=$?
+    if (( rc == 1 )) && [[ -z "$out" ]] && [[ -s "$tmpdir/kwin.calls" ]]; then
+        _pass "T4.21 — unknown KWin answer fails open: keeps polling to the timeout (PRINCIPLES #5)"
+    else
+        _fail "T4.21" "rc=$rc out='$out'"
+    fi
+}
+
 test_t4_15
 test_t4_16
 test_t4_17
+test_t4_18
+test_t4_19
+test_t4_20
+test_t4_21
 
 echo ""
 echo "$TESTS_PASSED/$TEST_TOTAL tests passed."

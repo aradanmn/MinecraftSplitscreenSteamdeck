@@ -58,12 +58,12 @@ set -euo pipefail
 #   MCSS_LAUNCHER_ROOT — override launcher base dir (resolved by runtime_context.sh)
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.8 2026-12-16  MCSS_KWIN_WINDOW_DETECT: _poll_for_window asks KWin (Wayland)
 #   v1.7 2026-07-20  #70: spawn_instance caps maxFps to host display refresh
 #   v1.6 2026-07-19  Fix #95: document seed/re-assert split for first-boot race
 #   v1.5 2026-07-17  Standard JVM GC flags per instance; setInstanceCfgValue fix
 #   v1.4 2026-07-15  #51/D11,D13: state accessors + shared /proc parser unified
 #   v1.3 2026-07-09  #45: constants/paths sourced from runtime_context.sh
-#   v1.2 2026-07-05  Fix #57 (UNTESTED): map-keeper re-shows late-unmapped win
 # =============================================================================
 
 # #45: instance prefix, account prefix, window-title prefix, slot count, and
@@ -97,6 +97,9 @@ if [[ -z "${_INSTANCE_LIFECYCLE_CONSTANTS_LOCKED:-}" ]]; then
     readonly INSTANCE_LIFECYCLE_MAP_KEEP_INTERVAL_S=2
     # Window poll can take longer than the java poll (MC takes 60-90s to open its window).
     readonly INSTANCE_LIFECYCLE_WINDOW_POLL_TIMEOUT_S=120
+    # MCSS_KWIN_WINDOW_DETECT: ask KWin every 4th window-poll iteration (every 2 s at
+    # the 0.5 s interval) — a KWin query costs a script load plus a journal read.
+    readonly INSTANCE_LIFECYCLE_KWIN_QUERY_EVERY=4
     # H11: derive loop iteration counts from timeout / interval instead of hardcoding 120/240
     # (which silently duplicated the constants). awk handles the fractional 0.5s interval.
     INSTANCE_LIFECYCLE_JAVA_POLL_ITERS=$(awk "BEGIN{print int(${INSTANCE_LIFECYCLE_POLL_TIMEOUT_S}/${INSTANCE_LIFECYCLE_POLL_INTERVAL_S})}")
@@ -672,11 +675,13 @@ _emit_pid_tree() {
 # _poll_for_window: Wait for the Minecraft window to appear.
 # Inputs:
 #   $1 — slot
-#   Globals: MCSS_WINDOW_TITLE_PREFIX (read),
-#     INSTANCE_LIFECYCLE_WINDOW_POLL_ITERS, INSTANCE_LIFECYCLE_POLL_INTERVAL_S
+#   Globals: MCSS_WINDOW_TITLE_PREFIX, MCSS_KWIN_WINDOW_DETECT (read),
+#     INSTANCE_LIFECYCLE_WINDOW_POLL_ITERS, INSTANCE_LIFECYCLE_POLL_INTERVAL_S,
+#     INSTANCE_LIFECYCLE_KWIN_QUERY_EVERY
 # Outputs:
-#   stdout — window ID, or empty string if not found within the poll timeout
-#   return — 0 if found, 1 on timeout (WARNING logged to stderr)
+#   stdout — X11 window ID; empty when the window was found via KWin only (a
+#     Wayland client: no X11 id exists) or not found within the poll timeout
+#   return — 0 if found (either way), 1 on timeout (WARNING logged to stderr)
 # Strategy (via dex — the single X11 layer):
 #   1. dex_search --name "SplitscreenP<slot>" — works only with LWJGL 2 (the title
 #      property is ignored by LWJGL 3 / GLFW, and modern MC overwrites the caption to
@@ -686,6 +691,10 @@ _emit_pid_tree() {
 #      _get_wid_from_state can find it by name on future calls. Positioning is
 #      apply_layout's job. Searching the subtree (not just the stored java_pid) is what
 #      makes this tolerant of the two-java-per-instance / wrong-stored-pid case.
+#   3. (MCSS_KWIN_WINDOW_DETECT=1) kwin_window_owner_pids over the same subtree —
+#      a NATIVE Wayland window (GLFW 3.4 / LWJGL 3.4.x) is invisible to 1-2. On a
+#      KWin match with no X11 window: return 0 with EMPTY stdout (no wid), and
+#      apply_layout positions the window by PID through KWin.
 _poll_for_window() {
     local slot="$1"
 
@@ -725,6 +734,42 @@ _poll_for_window() {
                     return 0
                 fi
             done < <(_collect_slot_pids "$slot")
+        fi
+
+        # Strategy 3 (MCSS_KWIN_WINDOW_DETECT=1): ask KWin. GLFW 3.4 (LWJGL 3.4.x)
+        # opens a NATIVE Wayland window inside the nested Plasma session, which
+        # strategies 1-2 (X11 via dex) can never see, so this poll used to run its
+        # full timeout before apply_layout's KWin-by-PID fallback placed the window.
+        # KWin sees Wayland and X11 windows alike; once it has one for this slot's
+        # java subtree, return success with NO wid: apply_layout then positions it
+        # by PID through KWin (window_manager's managed frameGeometry path). The
+        # X11 strategies stay first so an X11 window keeps the override_redirect
+        # path, and dex is re-checked once on a KWin match to close the race where
+        # an X11 window maps between the two checks. Every
+        # INSTANCE_LIFECYCLE_KWIN_QUERY_EVERY iterations, not every one: each query
+        # is a KWin script load plus a journal read. Fails open (PRINCIPLES #5): an
+        # unknown answer just keeps polling, exactly as before.
+        if [[ "${MCSS_KWIN_WINDOW_DETECT:-0}" == "1" ]] && (( _i > 10 )) \
+                && (( _i % INSTANCE_LIFECYCLE_KWIN_QUERY_EVERY == 0 )) \
+                && type kwin_window_owner_pids >/dev/null 2>&1 \
+                && kwin_positioner_available; then
+            local -a slot_pids=()
+            mapfile -t slot_pids < <(_collect_slot_pids "$slot")
+            local kwin_pid
+            if (( ${#slot_pids[@]} > 0 )) \
+                    && kwin_pid=$(kwin_window_owner_pids "${slot_pids[@]}" | head -1) \
+                    && [[ -n "$kwin_pid" ]]; then
+                wid=$(dex_search --pid "$kwin_pid" 2>/dev/null | tail -1 || true)
+                if [[ -n "$wid" ]]; then
+                    echo "[instance_lifecycle] Found window by PID $kwin_pid for slot $slot: wid=$wid" >&2
+                    dex_set_name "$wid" "${MCSS_WINDOW_TITLE_PREFIX}${slot}" 2>/dev/null || true
+                    echo "$wid"
+                    return 0
+                fi
+                echo "[instance_lifecycle] Window for slot $slot found via KWin (pid $kwin_pid, no X11 window: Wayland client); positioning by PID" >&2
+                echo ""
+                return 0
+            fi
         fi
 
         sleep "$INSTANCE_LIFECYCLE_POLL_INTERVAL_S"
