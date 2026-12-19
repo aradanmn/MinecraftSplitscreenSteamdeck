@@ -150,14 +150,21 @@ _get_wid_from_state() {
     echo "$wid"
 }
 
-# _get_pid_from_state: Read a slot's Minecraft (java) PID from the state JSON.
-# The KWin positioner matches windows by PID (window.windowId is undefined in
-# KWin 6.x), so this is the primary identifier for Path-B positioning.
+# _get_pid_from_state: Read the PID that owns a slot's window from the state
+# JSON. The KWin positioner matches windows by PID (window.windowId is
+# undefined in KWin 6.x), so this is the primary identifier for Path-B
+# positioning. #277: the PID KWin itself matched a Wayland-only window to
+# (window_pid) wins over the stored java pid; the two differ when the slot's
+# java subtree has more than one process, and placing by the wrong one is a
+# silent NOMATCH.
 # Inputs: $1 — slot (1-4)
 # Outputs: stdout — PID, or empty string
 _get_pid_from_state() {
-    # Fix #51 (D11): thin alias over the instance_lifecycle accessor.
-    get_java_pid "$1" 2>/dev/null || true
+    # Fix #51 (D11): thin alias over the instance_lifecycle accessors.
+    local pid=""
+    pid=$(get_window_pid "$1" 2>/dev/null || true)
+    [[ -n "$pid" ]] || pid=$(get_java_pid "$1" 2>/dev/null || true)
+    echo "$pid"
 }
 
 # _position_slot: Position a slot's window to an exact cell.

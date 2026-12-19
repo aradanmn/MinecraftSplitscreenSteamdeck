@@ -47,12 +47,11 @@ set -euo pipefail
 #          `[kwin_positioner]` prefix.
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.6 2026-12-19  #277: kwin_set_noborder bounded + pid-checked (Wayland)
 #   v1.5 2026-12-16  kwin_window_owner_pids: KWin-side window query (Wayland)
 #   v1.4 2026-08-01  #98 item 1: set -euo pipefail (last runtime module without it)
 #   v1.3 2026-07-09  #45: generated scripts move to $MCSS_HELPER_DIR (N6/N7)
 #   v1.2 2026-07-01  v1.1 batch: env guard, nested-session teardown, audits
-#   v1.1 2026-06-27  Tried raise/jiggle/minimize-toggle repaints; all
-#                    reverted — frameGeometry-only placement
 #   v1.0 2026-06-22  Initial extraction: KWin-scripting one-shot placement
 # =============================================================================
 
@@ -66,6 +65,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/runtime_context.sh"
 if [[ -z "${_KWIN_POSITIONER_CONSTANTS_LOCKED:-}" ]]; then
     readonly KWIN_QUERY_READBACK_TRIES=10
     readonly KWIN_QUERY_READBACK_INTERVAL_S=0.1
+    # #277: bound on each qdbus call kwin_set_noborder makes. An unbounded
+    # noborder call hung spawn_instance in June 2026 (8431f30).
+    readonly KWIN_NOBORDER_QDBUS_TIMEOUT_S=3
     _KWIN_POSITIONER_CONSTANTS_LOCKED=1   # process-local — NOT exported
 fi
 
@@ -77,6 +79,17 @@ fi
 kwin_qdbus() {
     if command -v qdbus6 >/dev/null 2>&1; then qdbus6 "$@"
     elif command -v qdbus >/dev/null 2>&1; then qdbus "$@"
+    else return 127; fi
+}
+
+# _kwin_qdbus_bounded: kwin_qdbus with a time limit (PRINCIPLES #6). timeout(1)
+# signals only the qdbus child it started itself (PRINCIPLES #7).
+# Inputs: $1 — seconds; $2... — forwarded to qdbus6/qdbus
+# Outputs: as kwin_qdbus; return 124 when the limit was hit
+_kwin_qdbus_bounded() {
+    local limit_s="$1"; shift
+    if command -v qdbus6 >/dev/null 2>&1; then timeout "$limit_s" qdbus6 "$@"
+    elif command -v qdbus >/dev/null 2>&1; then timeout "$limit_s" qdbus "$@"
     else return 127; fi
 }
 
@@ -265,7 +278,9 @@ KWINJS
 }
 
 # kwin_set_noborder: strip the title bar/border from window(s) owned by <pid>
-# via KWin scripting (w.noBorder = true), ONCE. Setting noBorder makes KWin recreate the
+# via KWin scripting (w.noBorder = true), ONCE. #277: used ONLY for native
+# Wayland windows (no X11 WID, so no _MOTIF_WM_HINTS); X11 windows keep
+# dex_set_decorations. Every qdbus call is bounded (KWIN_NOBORDER_QDBUS_TIMEOUT_S). Setting noBorder makes KWin recreate the
 # decoration (a brief reparent), so call this exactly once when the window first appears —
 # NOT per reflow (repeated recreates unmap/clobber geometry). Replaces the at-map "No
 # titlebar and frame" window rule, which is unreliable because Minecraft sets its caption/
@@ -274,12 +289,13 @@ KWINJS
 #   $1 — pid
 #   Globals: MCSS_HELPER_DIR (read, via mcss_resolve_paths)
 # Outputs:
-#   return — 0 on success, 1 if pid is empty, KWin is unreachable, or
-#     loadScript failed
+#   return — 0 on success, 1 if pid is not an integer, KWin is unreachable,
+#     loadScript failed or timed out
 #   side effects — writes+deletes a generated .js file under MCSS_HELPER_DIR
 kwin_set_noborder() {
-    local pid="$1"
-    [[ -z "$pid" ]] && return 1
+    local pid="${1:-}"
+    # E5 (2026-09-28 review): pid is interpolated into KWin JS — integers only.
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
     if ! _kwin_import_session_env; then
         echo "[kwin_positioner] ERROR: org.kde.KWin not reachable (noborder)" >&2
         return 1
@@ -306,20 +322,24 @@ KWINJS
     # H8: do NOT strip non-digits with `tr -dc '0-9'` — that turns an error reply like
     # "ERROR: 123" into the bogus script id "123". Capture raw, then require the whole
     # trimmed string to be a plain integer.
-    id=$(kwin_qdbus org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$jsfile" "$name" 2>/dev/null)
+    id=$(_kwin_qdbus_bounded "$KWIN_NOBORDER_QDBUS_TIMEOUT_S" org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$jsfile" "$name" 2>/dev/null) || id=""
     id="${id//[$'\t\r\n ']/}"
     if ! [[ "$id" =~ ^[0-9]+$ ]]; then
         echo "[kwin_positioner] ERROR: loadScript returned no valid id (got '${id}')" >&2
+        # A timed-out load may still land in KWin later: unload by name too.
+        _kwin_qdbus_bounded "$KWIN_NOBORDER_QDBUS_TIMEOUT_S" org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "$name" >/dev/null 2>&1 || true
         rm -f "$jsfile"
         return 1
     fi
 
-    kwin_qdbus org.kde.KWin "/Scripting/Script${id}" org.kde.kwin.Script.run >/dev/null 2>&1 \
-        || kwin_qdbus org.kde.KWin "/${id}" org.kde.kwin.Script.run >/dev/null 2>&1
+    local rc=0
+    _kwin_qdbus_bounded "$KWIN_NOBORDER_QDBUS_TIMEOUT_S" org.kde.KWin "/Scripting/Script${id}" org.kde.kwin.Script.run >/dev/null 2>&1 \
+        || _kwin_qdbus_bounded "$KWIN_NOBORDER_QDBUS_TIMEOUT_S" org.kde.KWin "/${id}" org.kde.kwin.Script.run >/dev/null 2>&1 \
+        || rc=1
     sleep 0.2
-    kwin_qdbus org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "$name" >/dev/null 2>&1
+    _kwin_qdbus_bounded "$KWIN_NOBORDER_QDBUS_TIMEOUT_S" org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "$name" >/dev/null 2>&1 || true
     rm -f "$jsfile"
-    return 0
+    (( rc == 0 ))
 }
 
 # kwin_window_owner_pids: Ask KWin which of the given PIDs own a normal managed

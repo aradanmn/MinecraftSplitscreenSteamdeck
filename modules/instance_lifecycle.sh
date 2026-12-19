@@ -24,6 +24,8 @@ set -euo pipefail
 #   get_bwrap_pid(slot)           — stdout: PID or empty
 #   get_java_pid(slot)            — stdout: PID or empty
 #   get_window_id(slot)           — stdout: X11 WID or empty
+#   get_window_pid(slot)          — stdout: PID KWin matched a Wayland-only
+#                                   window to (#277), or empty
 #   _get_slot_field(slot, field, [jq_default]) — generic getter; the ONE
 #                                   encoding of .slots[$slot].<field> (#51/D11)
 #
@@ -40,6 +42,7 @@ set -euo pipefail
 # Functions CONSUMED from other modules (type-guarded — absent is survivable):
 #   proxy_start_slot/proxy_virtual_nodes — controller_proxy.sh (#38 PR-b spawn)
 #   proxy_stop_slot                      — controller_proxy.sh (#174 teardown)
+#   kwin_window_owner_pids, kwin_set_noborder — kwin_positioner.sh (#277)
 #   CONTROLLER_MONITOR_STEAM_VENDOR — legacy alias for MCSS_STEAM_VENDOR_ID,
 #   still read by _build_bwrap_command's vendor comparison.
 #   Test-only overrides: SPLITSCREEN_MOCK_SPAWN, BWRAP_CMD.
@@ -58,12 +61,13 @@ set -euo pipefail
 #   MCSS_LAUNCHER_ROOT — override launcher base dir (resolved by runtime_context.sh)
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.9 2026-12-19  #277: X11 vs Wayland windows detected per slot (no flag);
+#                    window_pid + borderless-once for Wayland windows
 #   v1.8 2026-12-16  MCSS_KWIN_WINDOW_DETECT: _poll_for_window asks KWin (Wayland)
 #   v1.7 2026-07-20  #70: spawn_instance caps maxFps to host display refresh
 #   v1.6 2026-07-19  Fix #95: document seed/re-assert split for first-boot race
 #   v1.5 2026-07-17  Standard JVM GC flags per instance; setInstanceCfgValue fix
 #   v1.4 2026-07-15  #51/D11,D13: state accessors + shared /proc parser unified
-#   v1.3 2026-07-09  #45: constants/paths sourced from runtime_context.sh
 # =============================================================================
 
 # #45: instance prefix, account prefix, window-title prefix, slot count, and
@@ -97,7 +101,7 @@ if [[ -z "${_INSTANCE_LIFECYCLE_CONSTANTS_LOCKED:-}" ]]; then
     readonly INSTANCE_LIFECYCLE_MAP_KEEP_INTERVAL_S=2
     # Window poll can take longer than the java poll (MC takes 60-90s to open its window).
     readonly INSTANCE_LIFECYCLE_WINDOW_POLL_TIMEOUT_S=120
-    # MCSS_KWIN_WINDOW_DETECT: ask KWin every 4th window-poll iteration (every 2 s at
+    # #277 window detection: ask KWin every 4th window-poll iteration (every 2 s at
     # the 0.5 s interval) — a KWin query costs a script load plus a journal read.
     readonly INSTANCE_LIFECYCLE_KWIN_QUERY_EVERY=4
     # H11: derive loop iteration counts from timeout / interval instead of hardcoding 120/240
@@ -160,10 +164,10 @@ _ensure_state_file() {
     _atomic_write "$state_file" "$(jq -n --arg mode "$mode" '{
         mode: $mode,
         slots: {
-            "1": {active: false, pid: null, event_node: null, js_node: null, bwrap_pid: null, wid: null},
-            "2": {active: false, pid: null, event_node: null, js_node: null, bwrap_pid: null, wid: null},
-            "3": {active: false, pid: null, event_node: null, js_node: null, bwrap_pid: null, wid: null},
-            "4": {active: false, pid: null, event_node: null, js_node: null, bwrap_pid: null, wid: null}
+            "1": {active: false, pid: null, event_node: null, js_node: null, bwrap_pid: null, wid: null, window_pid: null},
+            "2": {active: false, pid: null, event_node: null, js_node: null, bwrap_pid: null, wid: null, window_pid: null},
+            "3": {active: false, pid: null, event_node: null, js_node: null, bwrap_pid: null, wid: null, window_pid: null},
+            "4": {active: false, pid: null, event_node: null, js_node: null, bwrap_pid: null, wid: null, window_pid: null}
         }
     }')"
     # Fix #172: the per-slot geom cache is session-scoped and must not outlive
@@ -675,7 +679,7 @@ _emit_pid_tree() {
 # _poll_for_window: Wait for the Minecraft window to appear.
 # Inputs:
 #   $1 — slot
-#   Globals: MCSS_WINDOW_TITLE_PREFIX, MCSS_KWIN_WINDOW_DETECT (read),
+#   Globals: MCSS_WINDOW_TITLE_PREFIX (read),
 #     INSTANCE_LIFECYCLE_WINDOW_POLL_ITERS, INSTANCE_LIFECYCLE_POLL_INTERVAL_S,
 #     INSTANCE_LIFECYCLE_KWIN_QUERY_EVERY
 # Outputs:
@@ -691,10 +695,11 @@ _emit_pid_tree() {
 #      _get_wid_from_state can find it by name on future calls. Positioning is
 #      apply_layout's job. Searching the subtree (not just the stored java_pid) is what
 #      makes this tolerant of the two-java-per-instance / wrong-stored-pid case.
-#   3. (MCSS_KWIN_WINDOW_DETECT=1) kwin_window_owner_pids over the same subtree —
+#   3. kwin_window_owner_pids over the same subtree (#277: always on, no flag) —
 #      a NATIVE Wayland window (GLFW 3.4 / LWJGL 3.4.x) is invisible to 1-2. On a
-#      KWin match with no X11 window: return 0 with EMPTY stdout (no wid), and
-#      apply_layout positions the window by PID through KWin.
+#      KWin match with no X11 window: return 0 with EMPTY stdout (no wid), record
+#      the matched pid as the slot's window_pid (#277), and apply_layout
+#      positions the window by that PID through KWin.
 _poll_for_window() {
     local slot="$1"
 
@@ -736,7 +741,15 @@ _poll_for_window() {
             done < <(_collect_slot_pids "$slot")
         fi
 
-        # Strategy 3 (MCSS_KWIN_WINDOW_DETECT=1): ask KWin. GLFW 3.4 (LWJGL 3.4.x)
+        # Strategy 3: ask KWin. This is how the launcher tells which windowing
+        # scheme the game picked, per slot, with no setting: an X11 window is
+        # found by dex (strategies 1-2, and the re-check below) and keeps the
+        # override_redirect path; a window only KWin sees is a native Wayland
+        # one and goes down the KWin path (window_pid, KWin noBorder, placement
+        # by PID). #277: was behind MCSS_KWIN_WINDOW_DETECT (default off); with
+        # it off a Wayland window was still placed by the same KWin-by-PID
+        # fallback, only after the full timeout, so always asking changes when,
+        # not how. GLFW 3.4 (LWJGL 3.4.x)
         # opens a NATIVE Wayland window inside the nested Plasma session, which
         # strategies 1-2 (X11 via dex) can never see, so this poll used to run its
         # full timeout before apply_layout's KWin-by-PID fallback placed the window.
@@ -749,7 +762,7 @@ _poll_for_window() {
         # INSTANCE_LIFECYCLE_KWIN_QUERY_EVERY iterations, not every one: each query
         # is a KWin script load plus a journal read. Fails open (PRINCIPLES #5): an
         # unknown answer just keeps polling, exactly as before.
-        if [[ "${MCSS_KWIN_WINDOW_DETECT:-0}" == "1" ]] && (( _i > 10 )) \
+        if (( _i > 10 )) \
                 && (( _i % INSTANCE_LIFECYCLE_KWIN_QUERY_EVERY == 0 )) \
                 && type kwin_window_owner_pids >/dev/null 2>&1 \
                 && kwin_positioner_available; then
@@ -767,6 +780,9 @@ _poll_for_window() {
                     return 0
                 fi
                 echo "[instance_lifecycle] Window for slot $slot found via KWin (pid $kwin_pid, no X11 window: Wayland client); positioning by PID" >&2
+                # #277: remember WHICH pid owns the window — placement matches
+                # by PID, and it may not be the stored java pid.
+                update_slot_state "$slot" "{\"window_pid\": ${kwin_pid}}" || true
                 echo ""
                 return 0
             fi
@@ -845,7 +861,8 @@ update_slot_state() {
 # read consistency comes from _atomic_write's atomic mv.
 # Inputs:
 #   $1 — slot (1-4)
-#   $2 — field name (active | pid | bwrap_pid | wid | event_node | js_node)
+#   $2 — field name (active | pid | bwrap_pid | wid | window_pid | event_node |
+#        js_node)
 #   $3 — jq default expression for absent/null (default: empty)
 # Outputs:
 #   stdout — field value, or "" when the state file is missing/invalid
@@ -893,6 +910,42 @@ get_java_pid() {
 # xdotool name-search.
 get_window_id() {
     _get_slot_field "$1" wid
+}
+
+# _strip_wayland_decorations: #277 — remove the title bar and border from a
+# slot's NATIVE Wayland window (found via KWin, so no X11 WID and no
+# _MOTIF_WM_HINTS for dex_set_decorations to set). Runs once per spawn, before
+# the first placement. kwin_set_noborder bounds its own D-Bus calls: an
+# unbounded run of it hung spawn_instance for X11 windows in June 2026
+# (8431f30), which is why X11 windows never take this path.
+# Inputs:
+#   $1 — slot; $2 — the X11 WID found for it (empty for a Wayland window)
+# Outputs:
+#   return — always 0: a title bar left in place is cosmetic, never a reason
+#     to fail the spawn (PRINCIPLES #5)
+#   side effects — kwin_set_noborder on the slot's window_pid; stderr line
+_strip_wayland_decorations() {
+    local slot="$1" window_id="${2:-}" wl_pid=""
+    [[ -z "$window_id" ]] || return 0
+    wl_pid=$(get_window_pid "$slot" 2>/dev/null || true)
+    [[ "$wl_pid" =~ ^[0-9]+$ ]] || return 0
+    type kwin_set_noborder >/dev/null 2>&1 || return 0
+    if kwin_set_noborder "$wl_pid" 2>/dev/null; then
+        echo "[spawn_instance] Removed title bar/border via KWin for slot $slot (Wayland window, pid $wl_pid)" >&2
+    else
+        echo "[spawn_instance] WARNING: could not remove the title bar for slot $slot (Wayland window, pid $wl_pid); continuing" >&2
+    fi
+    return 0
+}
+
+# get_window_pid: Return the PID KWin matched this slot's window to when the
+# window is a native Wayland client (no X11 WID exists), or empty. #277: the
+# KWin placement path finds windows by PID, and the window can belong to a
+# different process in the slot's java subtree than the stored java "pid"
+# (the two-java case _collect_slot_pids exists for), which would leave the
+# window unplaced (KWin script reports NOMATCH).
+get_window_pid() {
+    _get_slot_field "$1" window_pid
 }
 
 # setInstanceCfgValue: Set (or replace) a key=value line in a PolyMC
@@ -1144,6 +1197,9 @@ spawn_instance() {
     fi
 
     # 7. Wait for window to appear and store its WID in state
+    # #277: clear any window_pid left from an earlier instance in this slot, so
+    # only a match from THIS poll can steer the KWin placement path.
+    update_slot_state "$slot" '{"window_pid": null}' || true
     local window_id
     window_id=$(_poll_for_window "$slot" || true)
     if [[ -n "$window_id" ]]; then
@@ -1174,6 +1230,9 @@ spawn_instance() {
     if [[ -n "$window_id" ]] && type dex_set_decorations >/dev/null 2>&1; then
         dex_set_decorations "$window_id" 0 2>/dev/null || true
     fi
+    # 7.6 #277: a native Wayland window has no _MOTIF_WM_HINTS; strip its title
+    # bar through KWin instead, once, before the first placement.
+    _strip_wayland_decorations "$slot" "$window_id"
 
     # 8. Apply layout with all currently active slots
     local updated_active
@@ -1292,7 +1351,7 @@ teardown_instance() {
     fi
 
     # 4. Update state file: mark slot inactive (including WID so layout doesn't find a stale window)
-    update_slot_state "$slot" "{\"active\": false, \"pid\": null, \"bwrap_pid\": null, \"event_node\": null, \"js_node\": null, \"wid\": null}"
+    update_slot_state "$slot" "{\"active\": false, \"pid\": null, \"bwrap_pid\": null, \"event_node\": null, \"js_node\": null, \"wid\": null, \"window_pid\": null}"
     # (geom cache + proxy already cleared above, before the active-slot guard)
 
     # Layout reflow is the caller's responsibility (e.g. SLOT_DIED handler calls
