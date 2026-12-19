@@ -91,10 +91,10 @@ test_t7_2() {
     runtime_count=$(grep -cvE '^[[:space:]]*(#|$)' "$REPO_ROOT/modules/runtime_modules.list" || true)
     local total=$(( installer_count + runtime_count ))
 
-    if (( total == 24 )); then
-        _pass "T7.2 — MODULE_FILES has 24 entries (11 installer + 13 runtime)"
+    if (( total == 25 )); then
+        _pass "T7.2 — MODULE_FILES has 25 entries (11 installer + 14 runtime)"
     else
-        local msg="expected 24 total entries (INSTALLER_MODULE_FILES +"
+        local msg="expected 25 total entries (INSTALLER_MODULE_FILES +"
         msg+=" runtime_modules.list), found ${total}"
         msg+=" (${installer_count} + ${runtime_count})"
         _fail "T7.2" "$msg"
