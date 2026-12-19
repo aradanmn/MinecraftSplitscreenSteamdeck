@@ -28,10 +28,13 @@ set -euo pipefail
 #     product uniq" lines (uniq may be empty; #38 PR3 field 8, see below)
 #   start_controller_monitor(mode)      — blocks; writes CONTROLLER_ADD/REMOVE to FIFO
 #   get_controller_by_index(index, mode) — stdout: "event_node js_node" or empty
+#   steam_controller_present()          — exit 0 if a physical Valve controller
+#     (not the Deck's built-in, not a Steam virtual) is connected (#274)
 #
 # Globals PROVIDED:
 #   CONTROLLER_MONITOR_DEFAULT_PROC_PATH — readonly, default /proc path
 #   CONTROLLER_MONITOR_DEBOUNCE_MS       — readonly, add-event debounce window
+#   CONTROLLER_MONITOR_DECK_BUILTIN_PRODUCT — readonly, 1205 (#274)
 #   CONTROLLER_MONITOR_STEAM_VENDOR/PRODUCT — readonly legacy aliases for
 #     MCSS_STEAM_VENDOR_ID/PRODUCT_ID (one-release deprecation; see below)
 #
@@ -62,6 +65,7 @@ set -euo pipefail
 #   CONTROLLER_MONITOR_DEBOUNCE_MS  — override the add-event debounce window
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.6 2026-12-19  #274: steam_controller_present (query, message only)
 #   v1.5 2026-07-19  #38 PR3: parse_input_device_blocks field 8 (uniq);
 #                    threaded (inert) through every read site + CONTROLLER_ADD
 #   v1.4 2026-07-15  Fix #51 (D13): parse_input_device_blocks (/proc parser)
@@ -71,8 +75,6 @@ set -euo pipefail
 #                    (#19, #28, #48)
 #   v1.1 2026-06-26  Raw external-js binding promoted to DEFAULT; VALIDATED
 #                    on a Deck with 4 DS4s
-#   v1.0 2026-06-13  Initial extraction: Steam-virtual enumeration + udevadm
-#                    monitor
 # =============================================================================
 
 # #45: slot count, Deck vendor/product ids, and the raw-binding flag are owned
@@ -90,6 +92,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/runtime_context.sh"
 if [[ -z "${_CONTROLLER_MONITOR_CONSTANTS_LOCKED:-}" ]]; then
     readonly CONTROLLER_MONITOR_DEBOUNCE_MS=500
     readonly CONTROLLER_MONITOR_DEFAULT_PROC_PATH="/proc/bus/input/devices"
+    # #274: the Steam Deck's built-in controls (28de:1205). Not a "Steam
+    # Controller" for steam_controller_present: on a Deck it is always there.
+    readonly CONTROLLER_MONITOR_DECK_BUILTIN_PRODUCT="1205"
     _CONTROLLER_MONITOR_CONSTANTS_LOCKED=1   # process-local — NOT exported
 fi
 # One-release deprecation aliases for the ids (external consumers/tests);
@@ -654,6 +659,33 @@ _list_raw_external_pads() {
         fi
         _count=$((_count + 1))
     done
+}
+
+# steam_controller_present: #274 — is a PHYSICAL Valve controller connected
+# that can never be a player? A Steam Controller (on USB or through its
+# wireless receiver, e.g. 28de:1305 on a Steam Machine) gives no evdev js
+# gamepad node while Steam owns it; Steam turns it into a 28de:11ff virtual,
+# which the vendor gate drops by design (see _list_raw_external_pads). Used
+# only to explain an empty player list, never to count a player. Counts as
+# present: vendor MCSS_STEAM_VENDOR_ID with a product that is neither the
+# Steam virtual (MCSS_STEAM_PRODUCT_ID) nor the Deck's built-in
+# (CONTROLLER_MONITOR_DECK_BUILTIN_PRODUCT).
+# Inputs:
+#   Globals: MCSS_STEAM_VENDOR_ID, MCSS_STEAM_PRODUCT_ID (read);
+#   /proc/bus/input/devices (or PROC_INPUT_DEVICES)
+# Outputs:
+#   return — 0 if one is present, 1 if none (or the proc file is unreadable:
+#            fail open to the generic message)
+steam_controller_present() {
+    local vendor product name handlers sysfs phys keybits uniq
+    while IFS=$'\x1f' read -r vendor product name handlers sysfs phys \
+        keybits uniq; do
+        [[ "$vendor" == "$MCSS_STEAM_VENDOR_ID" ]] || continue
+        [[ "$product" == "$MCSS_STEAM_PRODUCT_ID" ]] && continue
+        [[ "$product" == "$CONTROLLER_MONITOR_DECK_BUILTIN_PRODUCT" ]] && continue
+        return 0
+    done < <(parse_input_device_blocks "$(_get_proc_input_path)" 2>/dev/null)
+    return 1
 }
 
 # list_eligible_controllers: Write the current eligible device list to
