@@ -806,12 +806,21 @@ handheld_flow() {
 # surface, so this is the one mcss_notify_user call site actually positioned
 # to work. Self-dismisses (PRINCIPLES #6): a user with no controller
 # connected has no way to dismiss a modal dialog themselves.
+# #274: when the only controller connected is a Valve Steam Controller, say
+# that instead. "No controller detected" read as if nothing was connected,
+# while Steam showed the controller as connected.
 # Outputs: side effects — mcss_notify_user call if available; no-op otherwise
 _notify_no_controller_docked() {
-    if type mcss_notify_user >/dev/null 2>&1; then
+    type mcss_notify_user >/dev/null 2>&1 || return 0
+    if type steam_controller_present >/dev/null 2>&1 && steam_controller_present; then
+        echo "[orchestrator] Only a Steam Controller is connected; it cannot be a split-screen player (#274)" >&2
+        mcss_notify_user "Minecraft Splitscreen" \
+            "Steam Controllers can't be split-screen players yet. Connect a PlayStation, Xbox or 8BitDo-style controller before launch." 8
+    else
         mcss_notify_user "Minecraft Splitscreen" \
             "No controller detected — docked splitscreen needs an external controller connected before launch." 8
     fi
+    return 0
 }
 
 docked_flow() {
