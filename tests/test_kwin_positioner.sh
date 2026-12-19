@@ -2,7 +2,7 @@
 set -uo pipefail
 
 # =============================================================================
-# Test Suite: kwin_window_owner_pids (MCSS_KWIN_WINDOW_DETECT) and
+# Test Suite: kwin_window_owner_pids (Wayland window detection) and
 #             kwin_set_noborder (#277, Wayland windows; T5.7-T5.9)
 # =============================================================================
 # GLFW 3.4 (LWJGL 3.4.x, Minecraft 26.x) opens a NATIVE Wayland window when
