@@ -15,9 +15,9 @@ set -uo pipefail
 # Run it once per scenario, with Steam running (Game Mode), and save each output:
 #   A. no controllers connected
 #   B. one Steam Controller (receiver plugged in, controller on)
-#   C. two Steam Controllers
-#   D. one Steam Controller + one DualShock 4
-#   E. like D, then turn the Steam Controller off (does its virtual go away?)
+#   C. one Steam Controller + one DualShock 4
+#   D. like C, then turn the Steam Controller off (does its virtual go away?)
+# (A second Steam Controller on the same receiver is not covered: no hardware.)
 # From another machine, without copying anything to the device:
 #   ssh <device> 'bash -s' < tests/probe-steam-controller.sh > probe-<scenario>.txt
 #
