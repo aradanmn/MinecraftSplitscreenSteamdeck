@@ -51,12 +51,12 @@ set -euo pipefail
 #          `[orchestrator] ` prefix.
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.11 2026-12-19 #290: _stop_monitors on hand-over; no CONTROLLER_ADD in handheld
 #   v1.10 2026-12-19 #229: display loss → 120 s grace, not instant teardown
 #   v1.9 2026-12-19  #286: no-controller stop shown on the #281 player panel
 #   v1.8 2026-08-02  #151-adjacent: one persistent FIFO fd (message-loss race)
 #   v1.7 2026-08-02  #151 fix: CONTROLLER_REMOVE quiesces proxy before release
 #   v1.6 2026-07-19  #38 PR3: CONTROLLER_ADD gains phys_uniq (parsed, discarded)
-#   v1.5 2026-07-17  Fix #86: named timeouts; #85 reflow via resolve_screen
 # =============================================================================
 
 # #45: slot count + screen dims are runtime_context-owned; sourcing it here is
@@ -527,6 +527,13 @@ _handle_msg() {
 
     case "$msg_type" in
         CONTROLLER_ADD)
+            # #290: handheld is one player on the Deck's own controls; a stray
+            # CONTROLLER_ADD (e.g. a monitor left from a docked phase) must not
+            # spawn another slot.
+            if [[ "${MCSS_MODE:-}" == "handheld" ]]; then
+                echo "[orchestrator] Ignoring CONTROLLER_ADD in handheld mode" >&2
+                return 0
+            fi
             # Parse controller fields. Format (controller_monitor, 5 fields):
             #   "CONTROLLER_ADD <event> <js> <vendor> <product> <uniq>"
             # read -r splits cleanly; a short test-harness message leaves the
@@ -996,6 +1003,7 @@ docked_flow() {
 
         # #229: apply a pending undock once its grace has run out.
         if ! _undock_tick; then
+            _stop_monitors   # #290: handheld_flow starts its own
             return 1
         fi
 
@@ -1101,23 +1109,15 @@ main() {
     echo "[orchestrator] main() exiting" >&2
 }
 
-# cleanup: Tear down all instances and kill every background worker this
-# module started (watchdog, controller monitor, dock monitor, in-flight
-# spawn subshells), then restore panels. Re-entrancy-guarded (H4) — safe to
-# call from both the end-of-flow path and the launcher's EXIT/signal trap.
-# Inputs: Globals: _WATCHDOG_PID, _CONTROLLER_MONITOR_PID, _DOCK_MONITOR_PID,
-#         _SPAWN_PIDS, DEX_PY_SCRIPT (read)
-# Outputs:
-#   side effects — kills tracked PIDs (+ children), tears down instances,
-#   restores panels, removes DEX_PY_SCRIPT; stderr log
-cleanup() {
-    # H4 (UNTESTED 2026-06-27): re-entrancy guard. cleanup() now runs from BOTH the
-    # end-of-flow path AND the EXIT/signal trap (see main()); without this guard it would
-    # double-run — killing already-dead PIDs and tearing down twice.
-    [[ -n "${_CLEANUP_DONE:-}" ]] && return 0
-    _CLEANUP_DONE=1
-    echo "[orchestrator] cleanup() starting" >&2
-
+# _stop_monitors: stop the watchdog, controller monitor and dock monitor this
+# module started (tracked PIDs, children first), and forget their PIDs.
+# #290: shared by cleanup() and the docked→handheld hand-over — the hand-over
+# used to return without this, and handheld_flow then overwrote the PIDs, so
+# the docked monitors kept running untracked (duplicate SLOT_DIED/DISPLAY
+# messages; the leaked controller monitor could spawn slot 2 in handheld).
+# Outputs: side effects — kills, stderr log; _WATCHDOG_PID,
+#          _CONTROLLER_MONITOR_PID, _DOCK_MONITOR_PID cleared; return 0
+_stop_monitors() {
     # ── Kill watchdog
     if [[ -n "$_WATCHDOG_PID" ]] && kill -0 "$_WATCHDOG_PID" 2>/dev/null; then
         kill -TERM "$_WATCHDOG_PID" 2>/dev/null || true
@@ -1165,6 +1165,31 @@ cleanup() {
         kill -KILL "$_DOCK_MONITOR_PID" 2>/dev/null || true
         echo "[orchestrator] Dock monitor PID $_DOCK_MONITOR_PID (+ children) killed" >&2
     fi
+    _WATCHDOG_PID=""
+    _CONTROLLER_MONITOR_PID=""
+    _DOCK_MONITOR_PID=""
+    return 0
+}
+
+# cleanup: Tear down all instances and kill every background worker this
+# module started (watchdog, controller monitor, dock monitor, in-flight
+# spawn subshells), then restore panels. Re-entrancy-guarded (H4) — safe to
+# call from both the end-of-flow path and the launcher's EXIT/signal trap.
+# Inputs: Globals: _WATCHDOG_PID, _CONTROLLER_MONITOR_PID, _DOCK_MONITOR_PID,
+#         _SPAWN_PIDS, DEX_PY_SCRIPT (read)
+# Outputs:
+#   side effects — kills tracked PIDs (+ children), tears down instances,
+#   restores panels, removes DEX_PY_SCRIPT; stderr log
+cleanup() {
+    # H4 (UNTESTED 2026-06-27): re-entrancy guard. cleanup() now runs from BOTH the
+    # end-of-flow path AND the EXIT/signal trap (see main()); without this guard it would
+    # double-run — killing already-dead PIDs and tearing down twice.
+    [[ -n "${_CLEANUP_DONE:-}" ]] && return 0
+    _CLEANUP_DONE=1
+    echo "[orchestrator] cleanup() starting" >&2
+
+    # ── Kill the three monitors (watchdog, controller monitor, dock monitor)
+    _stop_monitors
 
     # ── Kill any in-flight spawn subshells (N2)
     # A backgrounded spawn_instance brace group polls for java+window up to 120s; if one
