@@ -1063,7 +1063,8 @@ main() {
     # ── Detect mode
     local display_mode
     if type get_display_mode >/dev/null 2>&1; then
-        display_mode=$(get_display_mode)
+        # #293: unknown at startup → handheld (nothing is running yet to lose)
+        display_mode=$(get_display_mode) || display_mode="handheld"
     elif [[ -n "${SPLITSCREEN_MODE:-}" ]]; then
         display_mode="$SPLITSCREEN_MODE"
     else
