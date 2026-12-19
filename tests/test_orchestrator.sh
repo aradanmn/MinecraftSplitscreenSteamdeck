@@ -125,6 +125,8 @@ export ORCHESTRATOR_SPAWN_DELAY_S=0
 export ORCHESTRATOR_FIFO_READ_TIMEOUT_S=1
 export ORCHESTRATOR_EMPTY_EXIT_TICKS=2
 export ORCHESTRATOR_CONTROLLER_ACQUIRE_TIMEOUT_S=1
+export ORCHESTRATOR_UNDOCK_GRACE_S=120
+export ORCHESTRATOR_STOP_NOTICE_HOLD_S=0
 
 source "$REPO_ROOT/minecraftSplitscreen.sh"
 
@@ -281,39 +283,67 @@ JSON
 }
 
 # =============================================================================
-# T6.5 — _handle_msg requests handheld re-entry on DISPLAY_MODE_CHANGE handheld
+# T6.5 — #229: losing the external display never tears down on the message
 # =============================================================================
-# #103: the old test asserted handheld_flow calls docked_flow on
-# DISPLAY_MODE_CHANGE *docked* — a path the modular orchestrator does NOT
-# implement (that handler just sets mode and returns 0; the loop keeps running).
-# The real, implemented flow-switch is docked→handheld: _handle_msg tears down
-# every non-slot-1 instance and returns 1, the signal main() uses to re-enter
-# handheld_flow. Test that contract directly.
+# Was: _handle_msg DISPLAY_MODE_CHANGE handheld tore down every non-P1 slot at
+# once and returned 1. On 2026-12-19 a TV signal drop and a ~45 s dock
+# disconnect each closed players that way. Now, in docked_flow the message only
+# starts a grace (ORCHESTRATOR_UNDOCK_GRACE_S); in handheld_flow it is a no-op
+# (it used to `break` the loop and end the session — the original #229).
+# Each case runs in a bounded subshell with teardown_instance, layout and the
+# screen probe mocked; the sentinel file records any teardown.
+_t65_state() {
+    cat > "$1" <<JSON
+{"mode":"docked","slots":{"1":{"active":true,"pid":${FIXTURE_JAVA_PID_1},"event_node":"/dev/input/event3","js_node":"/dev/input/js0","bwrap_pid":${FIXTURE_BWRAP_PID_1}},"2":{"active":true,"pid":${FIXTURE_JAVA_PID_2},"event_node":"/dev/input/event4","js_node":"/dev/input/js1","bwrap_pid":${FIXTURE_BWRAP_PID_2}},"3":{"active":false,"pid":null,"event_node":null,"js_node":null,"bwrap_pid":null},"4":{"active":false,"pid":null,"event_node":null,"js_node":null,"bwrap_pid":null}}}
+JSON
+}
+# _t65_run <tmpdir> <script>: run <script> with the mocks; prints its stdout.
+_t65_run() {
+    local tmpdir="$1" script="$2"
+    _t65_state "$tmpdir/state.json"
+    (
+        export SPLITSCREEN_STATE="$tmpdir/state.json"
+        teardown_instance() { echo "$1" >> "$tmpdir/torn"; return 0; }
+        get_active_slots() { echo "1 2"; }
+        slot_is_active() { [[ "$1" == "1" ]]; }
+        _reflow_layout() { :; }
+        mcss_resolve_screen() { :; }
+        eval "$script"
+    ) 2>"$tmpdir/err" > "$tmpdir/out" &
+    _wait_bounded "$!" 8 || true
+    cat "$tmpdir/out"
+}
+
 test_t6_5() {
-    local tmpdir
+    local tmpdir out
     tmpdir=$(mktemp -d)
     trap 'rm -rf "$tmpdir"' RETURN
 
-    local state_file="$tmpdir/state.json"
-    cat > "$state_file" <<JSON
-{"mode":"docked","slots":{"1":{"active":true,"pid":${FIXTURE_JAVA_PID_1},"event_node":"/dev/input/event3","js_node":"/dev/input/js0","bwrap_pid":${FIXTURE_BWRAP_PID_1}},"2":{"active":true,"pid":${FIXTURE_JAVA_PID_2},"event_node":"/dev/input/event4","js_node":"/dev/input/js1","bwrap_pid":${FIXTURE_BWRAP_PID_2}},"3":{"active":false,"pid":null,"event_node":null,"js_node":null,"bwrap_pid":null},"4":{"active":false,"pid":null,"event_node":null,"js_node":null,"bwrap_pid":null}}}
-JSON
+    # a) docked: display lost → rc 0, nothing torn down, grace started
+    out=$(_t65_run "$tmpdir" '_ORCH_FLOW=docked; _UNDOCK_PENDING_SINCE=""; _handle_msg "DISPLAY_MODE_CHANGE handheld"; echo "rc=$? pending=${_UNDOCK_PENDING_SINCE:+set}"')
+    local a_ok=0; [[ "$out" == "rc=0 pending=set" && ! -f "$tmpdir/torn" ]] && a_ok=1
+    rm -f "$tmpdir/torn"
 
-    local sentinel="$tmpdir/teardown_slot2"
-    (
-        export SPLITSCREEN_STATE="$state_file"
-        teardown_instance() { [[ "$1" == "2" ]] && touch "$sentinel"; return 0; }
-        get_active_slots() { echo "1 2"; }
-        slot_is_active() { [[ "$1" == "1" ]]; }   # slot 1 survives the transition
-        _handle_msg "DISPLAY_MODE_CHANGE handheld"
-    ) >/dev/null 2>&1 &
-    local rc=0
-    _wait_bounded "$!" 8 || rc=$?   # returns the flow's exit code; 1 = handheld re-entry requested
+    # b) display back inside the grace → pending cleared, nothing torn down,
+    #    and the next tick does nothing
+    out=$(_t65_run "$tmpdir" '_ORCH_FLOW=docked; _UNDOCK_PENDING_SINCE=""; _handle_msg "DISPLAY_MODE_CHANGE handheld"; _handle_msg "DISPLAY_MODE_CHANGE docked"; _undock_tick; echo "rc=$? pending=${_UNDOCK_PENDING_SINCE:-none}"')
+    local b_ok=0; [[ "$out" == "rc=0 pending=none" && ! -f "$tmpdir/torn" ]] && b_ok=1
+    rm -f "$tmpdir/torn"
 
-    if (( rc == 1 )) && [[ -f "$sentinel" ]]; then
-        _pass "T6.5 — _handle_msg DISPLAY_MODE_CHANGE handheld tears down non-P1 and returns 1"
+    # c) tick before the grace runs out → 0, nothing torn down;
+    #    tick after it → 1, slot 2 (only) torn down, mode handheld
+    out=$(_t65_run "$tmpdir" '_ORCH_FLOW=docked; _UNDOCK_PENDING_SINCE=$(( SECONDS - ORCHESTRATOR_UNDOCK_GRACE_S + 30 )); _undock_tick; echo "early=$?"; _UNDOCK_PENDING_SINCE=$(( SECONDS - ORCHESTRATOR_UNDOCK_GRACE_S )); _undock_tick; echo "late=$? mode=$(jq -r .mode "$SPLITSCREEN_STATE")"')
+    local c_ok=0; [[ "$out" == $'early=0\nlate=1 mode=handheld' && "$(cat "$tmpdir/torn" 2>/dev/null)" == "2" ]] && c_ok=1
+    rm -f "$tmpdir/torn"
+
+    # d) #229: in handheld_flow the message is a no-op (rc 0, no teardown, no grace)
+    out=$(_t65_run "$tmpdir" '_ORCH_FLOW=handheld; _UNDOCK_PENDING_SINCE=""; _handle_msg "DISPLAY_MODE_CHANGE handheld"; echo "rc=$? pending=${_UNDOCK_PENDING_SINCE:-none}"')
+    local d_ok=0; [[ "$out" == "rc=0 pending=none" && ! -f "$tmpdir/torn" ]] && d_ok=1
+
+    if (( a_ok && b_ok && c_ok && d_ok )); then
+        _pass "T6.5 — display loss: grace instead of teardown; back in time keeps everyone; teardown only after ${ORCHESTRATOR_UNDOCK_GRACE_S}s; no-op in handheld_flow (#229)"
     else
-        _fail "T6.5" "expected return 1 + slot-2 teardown, got rc=$rc sentinel=$([[ -f "$sentinel" ]] && echo yes || echo no)"
+        _fail "T6.5" "a=$a_ok b=$b_ok c=$c_ok d=$d_ok"
     fi
 }
 

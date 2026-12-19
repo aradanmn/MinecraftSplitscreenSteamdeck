@@ -32,6 +32,7 @@ set -euo pipefail
 #   ORCHESTRATOR_CONTROLLER_ACQUIRE_TIMEOUT_S — readonly, docked startup
 #                                            controller acquisition window
 #   ORCHESTRATOR_STOP_NOTICE_HOLD_S       — readonly, #286 stop-panel hold
+#   ORCHESTRATOR_UNDOCK_GRACE_S           — readonly, #229 display-loss grace
 #
 # Globals CONSUMED (set elsewhere, read here):
 #   MCSS_MODE, MCSS_MAX_PLAYERS, MCSS_SCREEN_W/H,
@@ -50,12 +51,12 @@ set -euo pipefail
 #          `[orchestrator] ` prefix.
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.10 2026-12-19 #229: display loss → 120 s grace, not instant teardown
 #   v1.9 2026-12-19  #286: no-controller stop shown on the #281 player panel
 #   v1.8 2026-08-02  #151-adjacent: one persistent FIFO fd (message-loss race)
 #   v1.7 2026-08-02  #151 fix: CONTROLLER_REMOVE quiesces proxy before release
 #   v1.6 2026-07-19  #38 PR3: CONTROLLER_ADD gains phys_uniq (parsed, discarded)
 #   v1.5 2026-07-17  Fix #86: named timeouts; #85 reflow via resolve_screen
-#   v1.4 2026-07-09  #45: single MCSS_MODE/DISPLAY writers; one screen cascade
 # =============================================================================
 
 # #45: slot count + screen dims are runtime_context-owned; sourcing it here is
@@ -83,6 +84,11 @@ if [[ -z "${_ORCHESTRATOR_CONSTANTS_LOCKED:-}" ]]; then
     # #286: how long a "can't start" panel stays up before docked_flow exits to
     # Steam. Long enough to outlast the Plasma splash and be read on a TV.
     readonly ORCHESTRATOR_STOP_NOTICE_HOLD_S=15
+    # #229: when the external display disappears in docked mode, keep every
+    # player running this long before the docked→handheld teardown. A TV or
+    # receiver dropping its signal, or a bumped dock cable, comes back well
+    # inside this (2026-12-19: a full dock drop was back in ~45 s).
+    readonly ORCHESTRATOR_UNDOCK_GRACE_S=120
     _ORCHESTRATOR_CONSTANTS_LOCKED=1   # process-local — NOT exported
 fi
 
@@ -507,8 +513,9 @@ _reconnect_repoint() {
 #   Globals: MCSS_MAX_PLAYERS, SPLITSCREEN_STATE (read); _SPAWN_PIDS,
 #            _REFLOW_NEEDED (written)
 # Outputs:
-#   return — 0: event loop should continue; 1: DISPLAY_MODE_CHANGE→handheld,
-#            caller must re-enter handheld_flow
+#   return — 0: event loop should continue (#229: DISPLAY_MODE_CHANGE handheld
+#            no longer returns 1; docked_flow's _undock_tick does, after the
+#            grace)
 #   side effects — spawns/tears down instances, reflows layout, stderr log
 _handle_msg() {
     local msg="$1"
@@ -658,32 +665,26 @@ _handle_msg() {
                 docked)
                     echo "[orchestrator] Switching to docked mode (external display detected)" >&2
                     _set_mode "docked"
-                    ;;
-                handheld)
-                    echo "[orchestrator] Switching to handheld mode (built-in display only)" >&2
-                    # ── Docked→Handheld guard ────────────────────────────────
-                    # Keep slot 1 alive (it's P1 / Deck controls).
-                    # Tear down ALL other active slots.
-                    # Reflow to single-player layout if P1 remains.
-                    local active_slots
-                    active_slots=$(get_active_slots)
-                    local _s
-                    for _s in $active_slots; do
-                        if [[ "$_s" != "1" ]]; then
-                            echo "[orchestrator] Teardown slot $_s (docked→handheld transition)" >&2
-                            teardown_instance "$_s" 2>&1 | sed 's/^/[orchestrator] /' >&2 || true
-                        fi
-                    done
-
-                    _set_mode "handheld"
-
-                    # If slot 1 survived, reflow to fullscreen single-player layout
-                    if slot_is_active 1 2>/dev/null; then
-                        echo "[orchestrator] Slot 1 survived — reflowing to single-player layout" >&2
+                    if [[ -n "${_UNDOCK_PENDING_SINCE:-}" ]]; then
+                        echo "[orchestrator] External display back after $(( SECONDS - _UNDOCK_PENDING_SINCE ))s — every player kept (#229)" >&2
+                        _UNDOCK_PENDING_SINCE=""
                         _reflow_layout
                     fi
-                    # Return 1 so the caller can re-enter handheld_flow
-                    return 1
+                    ;;
+                handheld)
+                    # #229: never tear down on the message itself. In handheld_flow
+                    # this is a no-op (we ARE handheld — it used to `break` the loop
+                    # and end the session). In docked_flow it starts the undock
+                    # grace; _undock_tick applies the teardown only if the external
+                    # display is still gone after ORCHESTRATOR_UNDOCK_GRACE_S.
+                    if [[ "${_ORCH_FLOW:-}" == "handheld" ]]; then
+                        echo "[orchestrator] Already in handheld flow — nothing to tear down" >&2
+                        _set_mode "handheld"
+                    elif [[ -z "${_UNDOCK_PENDING_SINCE:-}" ]]; then
+                        _UNDOCK_PENDING_SINCE=$SECONDS
+                        echo "[orchestrator] External display gone — keeping every player for ${ORCHESTRATOR_UNDOCK_GRACE_S}s in case it comes back" >&2
+                        _reflow_layout
+                    fi
                     ;;
             esac
             ;;
@@ -693,6 +694,40 @@ _handle_msg() {
             ;;
     esac
     return 0
+}
+
+# _apply_undock: the Docked→Handheld guard, run once the #229 grace has run
+# out: keep slot 1 alive (P1 / Deck controls), tear down every other active
+# slot, switch mode, reflow P1 to full screen.
+# Outputs: side effects — teardown_instance per non-P1 slot, mode, layout
+_apply_undock() {
+    local active_slots _s
+    active_slots=$(get_active_slots)
+    for _s in $active_slots; do
+        if [[ "$_s" != "1" ]]; then
+            echo "[orchestrator] Teardown slot $_s (docked→handheld transition)" >&2
+            teardown_instance "$_s" 2>&1 | sed 's/^/[orchestrator] /' >&2 || true
+        fi
+    done
+    _set_mode "handheld"
+    _UNDOCK_PENDING_SINCE=""
+    if slot_is_active 1 2>/dev/null; then
+        echo "[orchestrator] Slot 1 survived — reflowing to single-player layout" >&2
+        _reflow_layout
+    fi
+    return 0
+}
+
+# _undock_tick: called once per docked_flow tick. If an undock has been
+# pending for ORCHESTRATOR_UNDOCK_GRACE_S, apply it.
+# Outputs: return — 1 if the undock was applied (caller re-enters
+#          handheld_flow), 0 otherwise
+_undock_tick() {
+    [[ -n "${_UNDOCK_PENDING_SINCE:-}" ]] || return 0
+    (( SECONDS - _UNDOCK_PENDING_SINCE >= ORCHESTRATOR_UNDOCK_GRACE_S )) || return 0
+    echo "[orchestrator] External display still gone after ${ORCHESTRATOR_UNDOCK_GRACE_S}s — switching to handheld" >&2
+    _apply_undock
+    return 1
 }
 
 # handheld_flow: Event loop for handheld mode — 1 slot only (slot 1), only
@@ -706,6 +741,8 @@ _handle_msg() {
 #            cleanup() and returns 0 when slot 1 dies or the flow ends
 #   side effects — starts dock/watchdog monitors, spawns slot 1, stderr log
 handheld_flow() {
+    _ORCH_FLOW=handheld
+    _UNDOCK_PENDING_SINCE=""
     set +e
     echo "[orchestrator] Starting handheld flow" >&2
     local fifo="${SPLITSCREEN_FIFO:-}"
@@ -848,6 +885,8 @@ _notify_no_controller_docked() {
 
 docked_flow() {
     set +e
+    _ORCH_FLOW=docked
+    _UNDOCK_PENDING_SINCE=""
     echo "[orchestrator] Starting docked flow" >&2
     local fifo="${SPLITSCREEN_FIFO:-}"
     if [[ -z "$fifo" ]]; then
@@ -953,6 +992,11 @@ docked_flow() {
                 # Otherwise clean exit
                 break
             }
+        fi
+
+        # #229: apply a pending undock once its grace has run out.
+        if ! _undock_tick; then
+            return 1
         fi
 
         # Independent liveness reap (don't rely solely on the watchdog — H9).
