@@ -51,12 +51,12 @@ set -euo pipefail
 #          `[orchestrator] ` prefix.
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.12 2026-12-19 #292: handheld→docked keeps 1 player + relaunch panel
 #   v1.11 2026-12-19 #290: _stop_monitors on hand-over; no CONTROLLER_ADD in handheld
 #   v1.10 2026-12-19 #229: display loss → 120 s grace, not instant teardown
 #   v1.9 2026-12-19  #286: no-controller stop shown on the #281 player panel
 #   v1.8 2026-08-02  #151-adjacent: one persistent FIFO fd (message-loss race)
 #   v1.7 2026-08-02  #151 fix: CONTROLLER_REMOVE quiesces proxy before release
-#   v1.6 2026-07-19  #38 PR3: CONTROLLER_ADD gains phys_uniq (parsed, discarded)
 # =============================================================================
 
 # #45: slot count + screen dims are runtime_context-owned; sourcing it here is
@@ -84,6 +84,9 @@ if [[ -z "${_ORCHESTRATOR_CONSTANTS_LOCKED:-}" ]]; then
     # #286: how long a "can't start" panel stays up before docked_flow exits to
     # Steam. Long enough to outlast the Plasma splash and be read on a TV.
     readonly ORCHESTRATOR_STOP_NOTICE_HOLD_S=15
+    # #292: panel number for the "quit and press Play again to add players"
+    # strip in a handheld session that got a TV (slot 2 is never used there).
+    readonly ORCHESTRATOR_RELAUNCH_NOTICE_SLOT=2
     # #229: when the external display disappears in docked mode, keep every
     # player running this long before the docked→handheld teardown. A TV or
     # receiver dropping its signal, or a bumped dock cable, comes back well
@@ -670,6 +673,18 @@ _handle_msg() {
             mcss_resolve_screen --refresh
             case "$new_mode" in
                 docked)
+                    # #292: a handheld session stays one player. Its slot 1 runs
+                    # unsandboxed (sees every pad), so extra docked players would
+                    # also drive P1. Keep P1 playing full-screen on the TV and say
+                    # that adding players needs a relaunch (Scott chose this over
+                    # restarting P1, 2026-12-19). Mode stays handheld, so the
+                    # CONTROLLER_ADD guard keeps holding.
+                    if [[ "${_ORCH_FLOW:-}" == "handheld" ]]; then
+                        echo "[orchestrator] External display in a handheld session — player 1 keeps playing; adding players needs a relaunch (#292)" >&2
+                        _reflow_layout
+                        _notify_relaunch_to_add_players
+                        return 0
+                    fi
                     echo "[orchestrator] Switching to docked mode (external display detected)" >&2
                     _set_mode "docked"
                     if [[ -n "${_UNDOCK_PENDING_SINCE:-}" ]]; then
@@ -687,6 +702,10 @@ _handle_msg() {
                     if [[ "${_ORCH_FLOW:-}" == "handheld" ]]; then
                         echo "[orchestrator] Already in handheld flow — nothing to tear down" >&2
                         _set_mode "handheld"
+                        _reflow_layout
+                        if type player_notice_close >/dev/null 2>&1; then
+                            player_notice_close "$ORCHESTRATOR_RELAUNCH_NOTICE_SLOT"   # #292
+                        fi
                     elif [[ -z "${_UNDOCK_PENDING_SINCE:-}" ]]; then
                         _UNDOCK_PENDING_SINCE=$SECONDS
                         echo "[orchestrator] External display gone — keeping every player for ${ORCHESTRATOR_UNDOCK_GRACE_S}s in case it comes back" >&2
@@ -700,6 +719,21 @@ _handle_msg() {
             echo "[orchestrator] Unknown message: $msg" >&2
             ;;
     esac
+    return 0
+}
+
+# _notify_relaunch_to_add_players: #292 — tell a handheld session that just got
+# a TV how to add players. A strip along the bottom of the screen, drawn as
+# panel ORCHESTRATOR_RELAUNCH_NOTICE_SLOT (unused in handheld); the panel closes
+# itself after PLAYER_NOTICE_ERROR_HOLD_S and on undock/session end. Best-effort.
+# Outputs: return — always 0; side effects — one player_notice panel
+_notify_relaunch_to_add_players() {
+    type player_notice_show >/dev/null 2>&1 || return 0
+    local w="${MCSS_SCREEN_W:-1280}" h="${MCSS_SCREEN_H:-800}" bh
+    bh=$(( h / 5 ))
+    player_notice_show "$ORCHESTRATOR_RELAUNCH_NOTICE_SLOT" error \
+        "TV connected — player 1 keeps playing"$'\n'"To add players: quit, then press Play again" \
+        0 $(( h - bh )) "$w" "$bh" || true
     return 0
 }
 
@@ -740,8 +774,8 @@ _undock_tick() {
 # handheld_flow: Event loop for handheld mode — 1 slot only (slot 1), only
 # the Deck's built-in controls (see the inline comment below for why no
 # controller monitor runs here), spawns slot 1 on entry, exits when it dies.
-# On DISPLAY_MODE_CHANGE docked, returns so the caller switches to
-# docked_flow.
+# On DISPLAY_MODE_CHANGE docked it stays a one-player session (#292): P1 is
+# reflowed to the TV and a panel says that adding players needs a relaunch.
 # Inputs: Globals: SPLITSCREEN_FIFO (read), ORCHESTRATOR_FIFO_READ_TIMEOUT_S
 # Outputs:
 #   return — 1 if SPLITSCREEN_FIFO is unset (fatal); otherwise runs
