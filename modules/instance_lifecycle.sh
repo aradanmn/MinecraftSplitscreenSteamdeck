@@ -61,13 +61,12 @@ set -euo pipefail
 #   MCSS_LAUNCHER_ROOT — override launcher base dir (resolved by runtime_context.sh)
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.10 2026-12-19 #282: Controlify re-assert via controlify_config.sh (4.x subfolder path)
 #   v1.9 2026-12-19  #277: X11 vs Wayland windows detected per slot (no flag);
 #                    window_pid + borderless-once for Wayland windows
 #   v1.8 2026-12-16  MCSS_KWIN_WINDOW_DETECT: _poll_for_window asks KWin (Wayland)
 #   v1.7 2026-07-20  #70: spawn_instance caps maxFps to host display refresh
 #   v1.6 2026-07-19  Fix #95: document seed/re-assert split for first-boot race
-#   v1.5 2026-07-17  Standard JVM GC flags per instance; setInstanceCfgValue fix
-#   v1.4 2026-07-15  #51/D11,D13: state accessors + shared /proc parser unified
 # =============================================================================
 
 # #45: instance prefix, account prefix, window-title prefix, slot count, and
@@ -1071,31 +1070,15 @@ spawn_instance() {
     launcher_dir="$MCSS_LAUNCHER_ROOT"
     rm -f "${launcher_dir}/instances/${MCSS_INSTANCE_PREFIX}${slot}/.minecraft/config/controllable/selected_controllers.json"
 
-    # 2.3 Set out_of_focus_input=true so unfocused instances respond to their controller
-    # Fix #95: this write only ever fired when the file already existed, so a
-    # bare fresh instance's TRUE first launch found no file, did nothing here,
-    # and Controlify's own first-boot default write (out_of_focus_input:false)
-    # went unchallenged. instance_creation.sh now seeds this file (with the
-    # flag already true) before any instance's first boot, so the `-f` check
-    # below is true from slot 1's very first spawn onward — this unconditional
-    # jq set (not just a false->true fixup) then re-asserts true every single
-    # launch, seed or no seed, belt-and-suspenders with that install-time seed.
-    # Residual: if Controlify's config loader ever fully regenerates (rather
-    # than field-merges) an unrecognized/partial file instead of preserving
-    # unknown-to-it-but-valid keys, the on-disk file could still flip back to
-    # false sometime during/after that first session — but Controlify reads
-    # the flag into memory at ITS OWN startup, which happens AFTER this write,
-    # so that session's actual input behavior is already correct regardless;
-    # any such later on-disk drift is caught and re-corrected here before the
-    # NEXT launch either way.
-    local controlify_cfg="${launcher_dir}/instances/${MCSS_INSTANCE_PREFIX}${slot}/.minecraft/config/controlify.json"
-    if [[ -f "$controlify_cfg" ]] && command -v jq >/dev/null 2>&1; then
-        local updated_cfg
-        updated_cfg=$(jq '.global.out_of_focus_input = true' "$controlify_cfg" 2>/dev/null)
-        if [[ -n "$updated_cfg" ]]; then
-            echo "$updated_cfg" > "$controlify_cfg"
-            echo "[spawn_instance] Set out_of_focus_input=true for slot $slot" >&2
-        fi
+    # 2.3 Controlify: accept controller input while this window is unfocused,
+    # and skip the bypass notice an unfocused player can't dismiss (#95, #282).
+    # Re-asserted on every spawn because Controlify rewrites its config on exit;
+    # it reads the file at its own startup, which is after this write.
+    if type controlify_enforce_input >/dev/null 2>&1; then
+        controlify_enforce_input "${launcher_dir}/instances/${MCSS_INSTANCE_PREFIX}${slot}/.minecraft" \
+            || echo "[spawn_instance] WARNING: Controlify settings not confirmed for slot $slot; continuing" >&2
+    else
+        echo "[spawn_instance] WARNING: controlify_config.sh not loaded; Controlify settings not checked" >&2
     fi
 
     # 2.5 Set window title via instance.cfg JvmArgs (merged with the installer's

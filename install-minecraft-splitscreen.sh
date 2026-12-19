@@ -27,6 +27,7 @@
 # not an oversight.
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.8 2026-12-19  #282: source controlify_config.sh (shared with the launcher)
 #   v1.7 2026-07-30  #91: lwjgl_management.sh -> version_management.sh;
 #                    steam_integration+desktop_launcher -> system_integration;
 #                    launcher_setup split -> +runtime_deploy.sh
@@ -37,7 +38,6 @@
 #   v1.3 2026-07-17  Fix #87: canonical JVM heap-default home + paired guards
 #   v1.2 2026-07-10  Fix #45 PR3: API base constants, MCSS_REPO_RAW_URL home,
 #                    runtime_modules.list — one manifest, four readers (#49)
-#   v1.1 2026-07-06  Fix: curl|bash bootstrap survives unset BASH_SOURCE
 # =============================================================================
 
 set -euo pipefail  # Exit on error, undefined vars, pipe failures
@@ -325,6 +325,9 @@ source "$MODULES_DIR/launcher_setup.sh"
 source "$MODULES_DIR/runtime_deploy.sh"
 source "$MODULES_DIR/version_management.sh"
 source "$MODULES_DIR/mod_management.sh"
+# controlify_config.sh is a runtime module, sourced here too so the installer seeds
+# Controlify with the same paths/keys the launcher re-asserts (#282).
+source "$MODULES_DIR/controlify_config.sh"
 source "$MODULES_DIR/instance_creation.sh"
 source "$MODULES_DIR/system_integration.sh"
 source "$MODULES_DIR/main_workflow.sh"

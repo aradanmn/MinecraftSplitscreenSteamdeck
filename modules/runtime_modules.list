@@ -14,6 +14,7 @@ controller_monitor.sh
 kwin_positioner.sh
 window_manager.sh
 controller_proxy.sh
+controlify_config.sh
 instance_lifecycle.sh
 slot_manager.sh
 watchdog.sh
