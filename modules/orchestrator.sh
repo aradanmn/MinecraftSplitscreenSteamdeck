@@ -31,6 +31,7 @@ set -euo pipefail
 #                                            exit grace (ticks)
 #   ORCHESTRATOR_CONTROLLER_ACQUIRE_TIMEOUT_S — readonly, docked startup
 #                                            controller acquisition window
+#   ORCHESTRATOR_STOP_NOTICE_HOLD_S       — readonly, #286 stop-panel hold
 #
 # Globals CONSUMED (set elsewhere, read here):
 #   MCSS_MODE, MCSS_MAX_PLAYERS, MCSS_SCREEN_W/H,
@@ -49,13 +50,10 @@ set -euo pipefail
 #          `[orchestrator] ` prefix.
 #
 # Version history (one line per version; details live in git; max 6 lines):
-#   v1.8 2026-08-02  #151-adjacent fix: _open_fifo_reader holds one persistent
-#                    FIFO fd for the process lifetime, closing a message-loss
-#                    race on simultaneous writes (open-close-per-call before)
-#   v1.7 2026-08-02  #151 fix: CONTROLLER_REMOVE calls proxy_quiesce_slot
-#                    before slot_release, closing the multi-pad-swap race
-#   v1.6 2026-07-19  #38 PR3: CONTROLLER_ADD gains phys_uniq (parsed,
-#                    discarded); _find_slot_by_uniq defined (unused)
+#   v1.9 2026-12-19  #286: no-controller stop shown on the #281 player panel
+#   v1.8 2026-08-02  #151-adjacent: one persistent FIFO fd (message-loss race)
+#   v1.7 2026-08-02  #151 fix: CONTROLLER_REMOVE quiesces proxy before release
+#   v1.6 2026-07-19  #38 PR3: CONTROLLER_ADD gains phys_uniq (parsed, discarded)
 #   v1.5 2026-07-17  Fix #86: named timeouts; #85 reflow via resolve_screen
 #   v1.4 2026-07-09  #45: single MCSS_MODE/DISPLAY writers; one screen cascade
 # =============================================================================
@@ -82,6 +80,9 @@ if [[ -z "${_ORCHESTRATOR_CONSTANTS_LOCKED:-}" ]]; then
     # Input creates its 28de:11ff virtual pads with a delay and staggered. If NONE appear in
     # this window, docked has no player (can't play on the built-in pad) → clean exit.
     readonly ORCHESTRATOR_CONTROLLER_ACQUIRE_TIMEOUT_S=5
+    # #286: how long a "can't start" panel stays up before docked_flow exits to
+    # Steam. Long enough to outlast the Plasma splash and be read on a TV.
+    readonly ORCHESTRATOR_STOP_NOTICE_HOLD_S=15
     _ORCHESTRATOR_CONSTANTS_LOCKED=1   # process-local — NOT exported
 fi
 
@@ -809,17 +810,39 @@ handheld_flow() {
 # #274: when the only controller connected is a Valve Steam Controller, say
 # that instead. "No controller detected" read as if nothing was connected,
 # while Steam showed the controller as connected.
-# Outputs: side effects — mcss_notify_user call if available; no-op otherwise
-_notify_no_controller_docked() {
-    type mcss_notify_user >/dev/null 2>&1 || return 0
+# #286: shown on the #281 player panel (full screen, held
+# ORCHESTRATOR_STOP_NOTICE_HOLD_S) when it can draw; mcss_notify_user is the
+# fallback. _no_controller_reason is the query half (CQS): it only picks the text.
+# Outputs: side effects — panel or mcss_notify_user; no-op if neither exists
+_no_controller_reason() {
     if type steam_controller_present >/dev/null 2>&1 && steam_controller_present; then
-        echo "[orchestrator] Only a Steam Controller is connected; it cannot be a split-screen player (#274)" >&2
-        mcss_notify_user "Minecraft Splitscreen" \
-            "Steam Controllers can't be split-screen players yet. Connect a PlayStation, Xbox or 8BitDo-style controller before launch." 8
+        echo "Steam Controllers can't be split-screen players yet. Connect a PlayStation, Xbox or 8BitDo-style controller before launch."
     else
-        mcss_notify_user "Minecraft Splitscreen" \
-            "No controller detected — docked splitscreen needs an external controller connected before launch." 8
+        echo "No controller detected — docked splitscreen needs an external controller connected before launch."
     fi
+}
+
+_notify_no_controller_docked() {
+    local reason
+    reason=$(_no_controller_reason)
+    if [[ "$reason" == "Steam Controllers"* ]]; then
+        echo "[orchestrator] Only a Steam Controller is connected; it cannot be a split-screen player (#274)" >&2
+    fi
+    # #286: the #281 panel is the one channel confirmed visible on the TV; the
+    # mcss_notify_user pop-up never was. Full screen, held so it outlasts the
+    # Plasma splash, then closed before we exit (it is ours to close).
+    if type player_notice_show >/dev/null 2>&1; then
+        mcss_resolve_screen 2>/dev/null || true
+        if player_notice_show 1 error \
+                "Can't start split-screen"$'\n'"${reason}"$'\n'"Returning to Steam…" \
+                0 0 "${MCSS_SCREEN_W:-1280}" "${MCSS_SCREEN_H:-800}"; then
+            sleep "$ORCHESTRATOR_STOP_NOTICE_HOLD_S"
+            player_notice_close 1 || true
+            return 0
+        fi
+    fi
+    type mcss_notify_user >/dev/null 2>&1 || return 0
+    mcss_notify_user "Minecraft Splitscreen" "$reason" 8
     return 0
 }
 

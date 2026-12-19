@@ -60,6 +60,9 @@ assert_equals() {
 
 # shellcheck source=/dev/null
 source "$REPO_ROOT/minecraftSplitscreen.sh"
+# #286: cases 1-6 and 2 exercise the pop-up fallback, so the real #281 panel
+# must be unable to draw here (no DISPLAY), whatever machine runs the suite.
+unset DISPLAY
 
 if ! declare -f _notify_no_controller_docked >/dev/null 2>&1; then
     echo "[FAIL] _notify_no_controller_docked not defined after sourcing minecraftSplitscreen.sh" >&2
@@ -114,6 +117,32 @@ assert_contains "case 5: a DS4 is not a Steam Controller → generic message" "$
 _out="$(_notify_with MISSING)"
 assert_contains "case 6: unreadable device list fails open → generic message" "$_out" "No controller detected"
 assert_equals "case 6: still exactly one notify call" "$(wc -l < "$_CALL_LOG" | tr -d ' ')" "1"
+
+# --- Cases 7-8 (#286): the stop is shown on the #281 panel when it can draw --
+_PANEL_LOG="$_FIX_DIR/panel.log"
+_panel_run() {   # $1 = what the stub player_notice_show returns
+    : > "$_CALL_LOG"; : > "$_PANEL_LOG"
+    (
+        mcss_notify_user() { printf '%s\n' "$*" >> "$_CALL_LOG"; }
+        mcss_resolve_screen() { MCSS_SCREEN_W=1920; MCSS_SCREEN_H=1080; }
+        player_notice_show() { printf 'show %s\n' "$*" >> "$_PANEL_LOG"; return "$_SHOW_RC"; }
+        player_notice_close() { printf 'close %s\n' "$*" >> "$_PANEL_LOG"; }
+        sleep() { printf 'sleep %s\n' "$*" >> "$_PANEL_LOG"; }
+        _SHOW_RC="$1" PROC_INPUT_DEVICES="$_FIX_DIR/devices" _notify_no_controller_docked 2>/dev/null
+    )
+}
+printf '%s\n' "$PUCK"$'\n\n'"$VIRT" > "$_FIX_DIR/devices"
+_panel_run 0
+_plog="$(cat "$_PANEL_LOG")"
+assert_contains "case 7: full-screen error panel on slot 1" "$_plog" "show 1 error"
+assert_contains "case 7: panel covers the whole screen" "$_plog" "0 0 1920 1080"
+assert_contains "case 7: panel carries the reason" "$_plog" "Steam Controllers can't be split-screen players"
+assert_contains "case 7: held for ORCHESTRATOR_STOP_NOTICE_HOLD_S" "$_plog" "sleep $ORCHESTRATOR_STOP_NOTICE_HOLD_S"
+assert_contains "case 7: our panel is closed before exit" "$_plog" "close 1"
+assert_equals "case 7: no pop-up when the panel showed" "$(wc -l < "$_CALL_LOG" | tr -d ' ')" "0"
+_panel_run 1
+assert_equals "case 8: panel can't draw → exactly one pop-up fallback" "$(wc -l < "$_CALL_LOG" | tr -d ' ')" "1"
+assert_equals "case 8: no hold when nothing is on screen" "$(grep -c '^sleep' "$_PANEL_LOG" || true)" "0"
 
 # --- Case 2: mcss_notify_user unavailable — no-op, does not error -----------
 > "$_CALL_LOG"
