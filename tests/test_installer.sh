@@ -78,7 +78,8 @@ test_t7_1() {
 # failing and being ignored (the suite is informational in CI). Corrected in #89
 # (+version_stamp.sh) and again in #91 (-lwjgl_management.sh -> version_management.sh,
 # -steam_integration.sh/-desktop_launcher.sh -> +system_integration.sh,
-# launcher_setup split -> +runtime_deploy.sh) so it can catch the next one.
+# launcher_setup split -> +runtime_deploy.sh), and in #282 (+controlify_config.sh)
+# so it can catch the next one.
 # =============================================================================
 test_t7_2() {
     local installer="$REPO_ROOT/install-minecraft-splitscreen.sh"
@@ -90,10 +91,10 @@ test_t7_2() {
     runtime_count=$(grep -cvE '^[[:space:]]*(#|$)' "$REPO_ROOT/modules/runtime_modules.list" || true)
     local total=$(( installer_count + runtime_count ))
 
-    if (( total == 23 )); then
-        _pass "T7.2 — MODULE_FILES has 23 entries (11 installer + 12 runtime)"
+    if (( total == 24 )); then
+        _pass "T7.2 — MODULE_FILES has 24 entries (11 installer + 13 runtime)"
     else
-        local msg="expected 23 total entries (INSTALLER_MODULE_FILES +"
+        local msg="expected 24 total entries (INSTALLER_MODULE_FILES +"
         msg+=" runtime_modules.list), found ${total}"
         msg+=" (${installer_count} + ${runtime_count})"
         _fail "T7.2" "$msg"

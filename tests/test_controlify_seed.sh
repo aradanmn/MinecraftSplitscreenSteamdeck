@@ -18,7 +18,7 @@ set -euo pipefail
 # Run: bash tests/test_controlify_seed.sh
 # =============================================================================
 
-readonly TEST_TOTAL=3
+readonly TEST_TOTAL=6
 
 # Fixture PID for the mock pgrep below. spawn_instance stores it as the
 # slot's "pid" in the state file; per repo convention (see
@@ -31,6 +31,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 source "$REPO_ROOT/modules/utilities.sh"
+source "$REPO_ROOT/modules/controlify_config.sh"
 source "$REPO_ROOT/modules/instance_creation.sh"
 # Same order as test_instance_lifecycle.sh: controller_monitor before
 # window_manager before instance_lifecycle (D13 dependency chain).
@@ -66,7 +67,9 @@ test_t95_1() {
     TARGET_DIR="$tmpdir"
 
     local instance_dir="$tmpdir/instances/latestUpdate-2"
-    local cfg="$instance_dir/.minecraft/config/controlify.json"
+    # #282: Controlify 4.x reads the subfolder path; that is where a fresh
+    # instance must be seeded.
+    local cfg="$instance_dir/.minecraft/config/controlify/controlify.json"
 
     install_fabric_and_mods "$instance_dir" "latestUpdate-2" "false" \
         >/dev/null 2>&1
@@ -76,9 +79,10 @@ test_t95_1() {
         return
     fi
 
-    local flag
+    local flag notice
     flag=$(jq -r '.global.out_of_focus_input' "$cfg" 2>/dev/null || echo "ERR")
-    if [[ "$flag" == "true" ]]; then
+    notice=$(jq -r '.global.seen_bypass_steam_input_notice' "$cfg" 2>/dev/null || echo "ERR")
+    if [[ "$flag" == "true" && "$notice" == "true" ]]; then
         _pass "T95.1 — fresh instance seeded with out_of_focus_input=true"
     else
         _fail "T95.1" "expected true, got '$flag' in $(cat "$cfg")"
@@ -140,7 +144,8 @@ test_t95_3() {
     MCSS_LAUNCHER_ROOT="$tmpdir"
 
     local cfg
-    cfg="$tmpdir/instances/latestUpdate-2/.minecraft/config/controlify.json"
+    # #282: the path Controlify 4.x actually reads (the old flat path was the bug).
+    cfg="$tmpdir/instances/latestUpdate-2/.minecraft/config/controlify/controlify.json"
     mkdir -p "$(dirname "$cfg")"
     cat > "$cfg" <<'JSON'
 {"global":{"out_of_focus_input":false,"showStatusHudElement":true},"version":3}
@@ -197,14 +202,86 @@ MOCKPOLY
 }
 
 # =============================================================================
+# Test T282.1 — both the 4.x subfolder file and a legacy flat file exist:
+# both get the keys, other settings in each are kept
+# =============================================================================
+test_t282_1() {
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    trap 'rm -rf "$tmpdir"' RETURN
+    local mc="$tmpdir/.minecraft" new old
+    new="$mc/config/controlify/controlify.json"
+    old="$mc/config/controlify.json"
+    mkdir -p "$(dirname "$new")"
+    echo '{"schema_version":17,"global":{"out_of_focus_input":false,"reach_around":"off"},"devices":{"a":{"name":"Pad"}}}' > "$new"
+    echo '{"global":{"out_of_focus_input":false},"version":3}' > "$old"
+
+    local rc=0
+    controlify_enforce_input "$mc" 2>/dev/null || rc=$?
+
+    local got
+    got=$(jq -r '[.global.out_of_focus_input, .global.seen_bypass_steam_input_notice, .global.reach_around, .devices.a.name, .schema_version] | join(",")' "$new")
+    got+="|$(jq -r '[.global.out_of_focus_input, .version] | join(",")' "$old")"
+    if [[ "$rc" == 0 && "$got" == "true,true,off,Pad,17|true,3" ]]; then
+        _pass "T282.1 — subfolder and legacy files both updated, other keys kept"
+    else
+        _fail "T282.1" "rc=$rc got=$got"
+    fi
+}
+
+# =============================================================================
+# Test T282.2 — an unparsable config is left exactly as it was (fail open),
+# the call reports failure, and no second file is seeded beside it
+# =============================================================================
+test_t282_2() {
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    trap 'rm -rf "$tmpdir"' RETURN
+    local mc="$tmpdir/.minecraft" new
+    new="$mc/config/controlify/controlify.json"
+    mkdir -p "$(dirname "$new")"
+    printf '{"global": {broken\n' > "$new"
+    local before
+    before=$(cat "$new")
+
+    local rc=0
+    controlify_enforce_input "$mc" 2>/dev/null || rc=$?
+
+    if [[ "$rc" == 1 && "$(cat "$new")" == "$before" && ! -e "$mc/config/controlify.json" \
+          && -z "$(find "$mc" -name '*.mcss-tmp.*')" ]]; then
+        _pass "T282.2 — unparsable config untouched, failure reported, no temp left"
+    else
+        _fail "T282.2" "rc=$rc content=$(cat "$new")"
+    fi
+}
+
+# =============================================================================
+# Test T282.3 — the 4.x subfolder path is listed first (the seed target), and
+# a missing directory argument is refused instead of writing to /config
+# =============================================================================
+test_t282_3() {
+    local first rc=0
+    first=$(controlify_config_paths "/x/.minecraft" | head -1)
+    controlify_enforce_input "" 2>/dev/null || rc=$?
+    if [[ "$first" == "/x/.minecraft/config/controlify/controlify.json" && "$rc" == 1 ]]; then
+        _pass "T282.3 — subfolder path first; empty directory argument refused"
+    else
+        _fail "T282.3" "first=$first rc=$rc"
+    fi
+}
+
+# =============================================================================
 # Run all tests
 # =============================================================================
-echo "=== Controlify seed/re-assert (#95) test suite ==="
+echo "=== Controlify seed/re-assert (#95, #282) test suite ==="
 echo ""
 
 test_t95_1
 test_t95_2
 test_t95_3
+test_t282_1
+test_t282_2
+test_t282_3
 
 echo ""
 echo "$TESTS_PASSED/$TEST_TOTAL tests passed."
