@@ -55,7 +55,8 @@ knowing about slots).
 | Dependency gates | `preflight.sh` | install AND launch; hard-stop lists live here only |
 | Session event loop, FIFO protocol, mode transitions | `orchestrator.sh` | the only FIFO *reader*; producers only write |
 | Slot/instance lifecycle, bwrap sandbox, state-JSON schema | `instance_lifecycle.sh` | ALL state-file reads go through its accessors (`_get_slot_field` etc.) — no raw jq elsewhere |
-| Layout policy (grid math, which slot → which cell) | `window_manager.sh` | |
+| Layout policy (grid math, which slot → which cell) | `window_manager.sh` | `slot_screen_area` is the one slot→cell rule; panels and windows both use it |
+| On-screen per-player loading/error panel | `player_notice.sh` | #281: tkinter window on the nested Xwayland; PIDs and text in files under `MCSS_HELPER_DIR`; closes before window placement and expires on its own; never blocks a launch |
 | KWin scripting transport | `kwin_positioner.sh` | qdbus/KWin-JS mechanics only, no layout policy |
 | Raw X11 mechanics | `dex.sh` | knows WIDs and atoms, never slots, state files, or `SplitscreenP*` naming |
 | Controller enumeration/identity | `controller_monitor.sh` | `/proc/bus/input` parsing lives here only |

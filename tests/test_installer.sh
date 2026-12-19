@@ -65,7 +65,7 @@ test_t7_1() {
 }
 
 # =============================================================================
-# T7.2 — MODULE_FILES contains all 23 modules (11 installer + 12 runtime)
+# T7.2 — MODULE_FILES contains all 24 modules (11 installer + 13 runtime)
 # NOTE: this count has drifted upward over time as runtime/installer modules
 # were added (preflight/kwin_positioner/orchestrator/dex/runtime_context,
 # evsieve_management #38 D4/PR1, controller_proxy.sh #38 M1/PR2, slot_manager.sh
@@ -91,10 +91,10 @@ test_t7_2() {
     runtime_count=$(grep -cvE '^[[:space:]]*(#|$)' "$REPO_ROOT/modules/runtime_modules.list" || true)
     local total=$(( installer_count + runtime_count ))
 
-    if (( total == 24 )); then
-        _pass "T7.2 — MODULE_FILES has 24 entries (11 installer + 13 runtime)"
+    if (( total == 25 )); then
+        _pass "T7.2 — MODULE_FILES has 25 entries (11 installer + 14 runtime)"
     else
-        local msg="expected 24 total entries (INSTALLER_MODULE_FILES +"
+        local msg="expected 25 total entries (INSTALLER_MODULE_FILES +"
         msg+=" runtime_modules.list), found ${total}"
         msg+=" (${installer_count} + ${runtime_count})"
         _fail "T7.2" "$msg"

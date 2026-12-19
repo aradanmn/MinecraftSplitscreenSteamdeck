@@ -27,9 +27,9 @@ set -euo pipefail
 #   SPLITSCREEN_SCREEN_W, SPLITSCREEN_SCREEN_H — force screen dimensions
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.5 2026-12-19  #281: slot_screen_area (one cell rule); layout moves panels
 #   v1.4 2026-07-17  Fix #86: dead-constant cleanup; #51/D11 state accessors
-#   v1.3 2026-07-09  #45/#53: screen/prefix/geom-dir globals via
-#                    runtime_context.sh
+#   v1.3 2026-07-09  #45/#53: screen/prefix/geom-dir globals via runtime_context.sh
 #   v1.2 2026-07-05  Fix #57 (UNTESTED): settle+re-assert covers full mode too
 #   v1.1 2026-06-27  Override_redirect cycle restored as PRIMARY path
 #                    (repaints occluded tiles)
@@ -289,6 +289,33 @@ compute_slot_geometry() {
     esac
 }
 
+# slot_screen_area: The screen area a slot gets in the current layout. The ONE
+# encoding of the cell rule (apply_layout and the #281 loading panel both use it):
+#   QUAD (3-4 players): cell = SLOT NUMBER (P1=UL, P2=UR, P3=LL, P4=LR), so a
+#     join/leave never reshuffles the others.
+#   HALF/FULL (1-2 players): cell = ORDER among active slots, so a scale-down
+#     collapses cleanly whichever slot numbers remain.
+# Inputs:
+#   $1 — slot, $2 — active_slots (space-separated), $3 — screen_w, $4 — screen_h
+# Outputs:
+#   stdout — "x y w h"
+#   return — 1 (no output) if the slot is not in active_slots
+slot_screen_area() {
+    local want="${1:-}" active_slots="${2:-}" screen_w="${3:-}" screen_h="${4:-}"
+    local grid_mode slot order=0 cell=""
+    grid_mode=$(compute_grid_mode "$active_slots")
+    for slot in $active_slots; do
+        [[ "$slot" =~ ^[1-${MCSS_MAX_PLAYERS}]$ ]] || continue
+        order=$((order+1))
+        if [[ "$slot" == "$want" ]]; then
+            if [[ "$grid_mode" == "quad" ]]; then cell="$slot"; else cell="$order"; fi
+            break
+        fi
+    done
+    [[ -n "$cell" ]] || return 1
+    compute_slot_geometry "$cell" "$grid_mode" "$screen_w" "$screen_h"
+}
+
 # apply_layout: Apply the full layout for the current active slots. Grid mode
 # is by active COUNT; active slots fill cells by order (so scale-down
 # collapses correctly).
@@ -326,16 +353,10 @@ apply_layout() {
         done
     fi
 
-    # Cell assignment (2026-06-27, user request — stable quadrants):
-    #   QUAD (3-4 players): cell = SLOT NUMBER → each player pinned to a FIXED quadrant
-    #     (P1=UL, P2=UR, P3=LL, P4=LR). A join/leave in quad mode never reshuffles the
-    #     others — P4 joining only fills LR; P3 leaving only empties LL.
-    #   HALF/FULL (1-2 players): cell = ORDER among active slots → a scale-down collapses
-    #     cleanly (2 survivors → top/bottom halves, 1 → fullscreen) regardless of WHICH
-    #     slot numbers remain (compute_slot_geometry's half mode only defines cells 1-2).
-    # compute_slot_geometry maps a cell index → rectangle (quad cell1=UL..cell4=LR).
+    # Each slot's area comes from slot_screen_area (the one encoding of the
+    # stable-quadrant / order-in-halves cell rule, 2026-06-27 user request).
     local -a active_array=($active_slots)
-    local slot cell geometry x y w h wid order=0
+    local slot geometry x y w h wid
     # MCSS_GEOM_DIR is path-group (set by mcss_resolve_paths, not at source
     # time) — resolve idempotently here so standalone callers get the canonical
     # value instead of an unbound-variable abort.
@@ -345,10 +366,12 @@ apply_layout() {
 
     for slot in "${active_array[@]}"; do
         [[ "$slot" =~ ^[1-${MCSS_MAX_PLAYERS}]$ ]] || continue
-        order=$((order+1))
-        if [[ "$grid_mode" == "quad" ]]; then cell="$slot"; else cell="$order"; fi
-        geometry=$(compute_slot_geometry "$cell" "$grid_mode" "$screen_w" "$screen_h")
+        geometry=$(slot_screen_area "$slot" "$active_slots" "$screen_w" "$screen_h")
         read -r x y w h <<< "$geometry"
+        # #281: a player still loading keeps their panel in step with the layout.
+        if type player_notice_move >/dev/null 2>&1; then
+            player_notice_move "$slot" "$x" "$y" "$w" "$h" 2>/dev/null || true
+        fi
         wid=$(_get_wid_from_state "$slot")
 
         # Skip a window already at its target (same WID + same geom): re-running the
@@ -363,10 +386,10 @@ apply_layout() {
             continue
         fi
 
-        echo "[window_manager] Repositioning slot $slot → cell $cell ${w}x${h}+${x}+${y} ($grid_mode)" >&2
+        echo "[window_manager] Repositioning slot $slot → ${w}x${h}+${x}+${y} ($grid_mode)" >&2
         _position_slot "$slot" "$x" "$y" "$w" "$h"
         mkdir -p "$_gd" 2>/dev/null; printf '%s' "$_sig" > "$_gf" 2>/dev/null
-        echo "[orchestrator] WINDOW ${MCSS_WINDOW_TITLE_PREFIX}${slot}: ${x},${y} ${w}x${h} ($grid_mode cell $cell) [kwin frameGeometry]" >&2
+        echo "[orchestrator] WINDOW ${MCSS_WINDOW_TITLE_PREFIX}${slot}: ${x},${y} ${w}x${h} ($grid_mode) [kwin frameGeometry]" >&2
         [[ -n "$wid" ]] && _verify_window_geometry "$slot" "$wid" "$x" "$y" "$w" "$h"
         _positioned+=("$slot:$x:$y:$w:$h")
     done
