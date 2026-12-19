@@ -61,12 +61,12 @@ set -euo pipefail
 #   MCSS_LAUNCHER_ROOT — override launcher base dir (resolved by runtime_context.sh)
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.11 2026-12-19 #281: on-screen loading/error panel; PolyMC account check
 #   v1.10 2026-12-19 #282: Controlify re-assert via controlify_config.sh (4.x subfolder path)
 #   v1.9 2026-12-19  #277: X11 vs Wayland windows detected per slot (no flag);
 #                    window_pid + borderless-once for Wayland windows
 #   v1.8 2026-12-16  MCSS_KWIN_WINDOW_DETECT: _poll_for_window asks KWin (Wayland)
 #   v1.7 2026-07-20  #70: spawn_instance caps maxFps to host display refresh
-#   v1.6 2026-07-19  Fix #95: document seed/re-assert split for first-boot race
 # =============================================================================
 
 # #45: instance prefix, account prefix, window-title prefix, slot count, and
@@ -989,6 +989,42 @@ _set_jvm_window_title() {
 
 # --- Public API ---
 
+# _polymc_account_present: 0 if PolyMC's accounts.json has an account whose
+# profile name is $1. Returns 2 when it can't tell (no file, no jq, unreadable
+# JSON): callers treat "don't know" as present (fail open).
+# Inputs: $1 — account name; Globals: MCSS_LAUNCHER_ROOT (read)
+_polymc_account_present() {
+    local name="$1" f="${MCSS_LAUNCHER_ROOT:-}/accounts.json" hit
+    [[ -f "$f" ]] && command -v jq >/dev/null 2>&1 || return 2
+    hit=$(jq -r --arg n "$name" '[.accounts[]? | select(.profile.name == $n)] | length' "$f" 2>/dev/null) || return 2
+    [[ "$hit" =~ ^[0-9]+$ ]] || return 2
+    (( hit > 0 ))
+}
+
+# _slot_notice_area: The screen area for a slot's #281 panel, from the same
+# layout rule apply_layout uses. Prints "x y w h"; returns 1 if unknown.
+_slot_notice_area() {
+    local slot="$1"
+    type slot_screen_area >/dev/null 2>&1 || return 1
+    mcss_resolve_screen 2>/dev/null || true
+    slot_screen_area "$slot" "$(get_active_slots)" "${MCSS_SCREEN_W:-1280}" "${MCSS_SCREEN_H:-800}"
+}
+
+# _slot_notice: Show (or update) a slot's #281 panel. Fail-open wrapper: a
+# missing module or an undrawable panel never affects the launch.
+# Inputs: $1 slot, $2 mode (loading|error), $3 text
+_slot_notice() {
+    local slot="$1" mode="$2" text="$3" area
+    type player_notice_show >/dev/null 2>&1 || return 0
+    if player_notice_is_open "$slot"; then
+        player_notice_set "$slot" "$mode" "$text" || true
+        return 0
+    fi
+    area=$(_slot_notice_area "$slot") || return 0
+    # shellcheck disable=SC2086  # area is "x y w h", split on purpose
+    player_notice_show "$slot" "$mode" "$text" $area || true
+}
+
 # spawn_instance: Spawn a Minecraft instance in the given slot.
 # Inputs:
 #   $1 — slot (1-4)
@@ -1138,6 +1174,22 @@ spawn_instance() {
     # 4. Mark slot as active in state file (preliminary, bwrap_pid filled after launch)
     update_slot_state "$slot" "{\"active\": true, \"event_node\": \"${event_node}\", \"js_node\": \"${js_node}\", \"pid\": null, \"bwrap_pid\": null}"
 
+    # 4.5 #281: put a panel in this player's screen area while the game starts,
+    # or say why it can't. The account check catches the 2026-12-19 Deck case:
+    # accounts named P1-P4 from an old install, so PolyMC sat at "launching"
+    # forever with nothing on screen. Still launch either way (fail open: a wrong
+    # check must never stop a player who would have started).
+    local account_name="${MCSS_ACCOUNT_PREFIX}${slot}" account_rc=0 notice_failed=0
+    _polymc_account_present "$account_name" || account_rc=$?
+    local account_msg="Player ${slot} can't start"$'\n'"No PolyMC account named ${account_name}."$'\n'"Re-run the installer to fix the accounts."
+    if (( account_rc == 1 )); then
+        echo "[spawn_instance] WARNING: no PolyMC account named ${account_name}; PolyMC will not start this player" >&2
+        _slot_notice "$slot" error "$account_msg"
+        notice_failed=1
+    else
+        _slot_notice "$slot" loading "Player ${slot}"$'\n'"loading Minecraft…"
+    fi
+
     # 5. Spawn the instance in its OWN process group via setsid.
     #    Previously `eval "$bwrap_command" &; bwrap_pid=$!` captured the PID of a
     #    transient subshell wrapper, NOT the real bwrap process (off by ~2). That
@@ -1168,6 +1220,7 @@ spawn_instance() {
     sleep 0.3
     if ! kill -0 "$bwrap_pid" 2>/dev/null; then
         echo "[spawn_instance] ERROR: bwrap PID $bwrap_pid died immediately after launch — aborting (skipping the ${INSTANCE_LIFECYCLE_POLL_TIMEOUT_S}s java poll)" >&2
+        (( notice_failed == 1 )) || _slot_notice "$slot" error "Player ${slot} didn't start"$'\n'"The game process exited right away."$'\n'"See the log for details."
         return 1
     fi
 
@@ -1177,14 +1230,32 @@ spawn_instance() {
     if [[ -n "$java_pid" ]]; then
         update_slot_state "$slot" "{\"pid\": ${java_pid}}"
         echo "[spawn_instance] Java PID: $java_pid" >&2
+    elif (( account_rc == 1 )); then
+        _slot_notice "$slot" error "$account_msg"
+    else
+        _slot_notice "$slot" error "Player ${slot} didn't start"$'\n'"Minecraft did not launch within ${INSTANCE_LIFECYCLE_POLL_TIMEOUT_S} s."$'\n'"See the log for details."
+        notice_failed=1
     fi
 
     # 7. Wait for window to appear and store its WID in state
     # #277: clear any window_pid left from an earlier instance in this slot, so
     # only a match from THIS poll can steer the KWin placement path.
     update_slot_state "$slot" '{"window_pid": null}' || true
-    local window_id
-    window_id=$(_poll_for_window "$slot" || true)
+    local window_id window_found=0
+    if window_id=$(_poll_for_window "$slot"); then window_found=1; else window_id=""; fi
+
+    # 7.0 #281: the panel must be gone before this player's window is placed
+    # (it is drawn above everything). If no window turned up but Minecraft is
+    # still running, its window may well be on screen where we can't see it, so
+    # close the panel rather than cover a live game with an error (fail open).
+    if type player_notice_close >/dev/null 2>&1; then
+        if (( window_found == 1 )) || { [[ -n "$java_pid" ]] && kill -0 "$java_pid" 2>/dev/null; }; then
+            player_notice_close "$slot"
+        elif (( notice_failed == 0 )); then
+            _slot_notice "$slot" error "Player ${slot} didn't start"$'\n'"Minecraft closed while loading."$'\n'"See the log for details."
+        fi
+    fi
+
     if [[ -n "$window_id" ]]; then
         update_slot_state "$slot" "{\"wid\": ${window_id}}"
         echo "[spawn_instance] Stored WID $window_id for slot $slot" >&2
@@ -1283,6 +1354,10 @@ teardown_instance() {
         proxy_stop_slot "$slot" 2>/dev/null || true
     fi
     rm -f "${MCSS_GEOM_DIR:-/tmp/mcss-geom}/slot${slot}" 2>/dev/null || true
+    # #281: a slot's panel never outlives the slot.
+    if type player_notice_close >/dev/null 2>&1; then
+        player_notice_close "$slot" 2>/dev/null || true
+    fi
 
     if ! slot_is_active "$slot"; then
         echo "[teardown_instance] Slot $slot is not active, nothing to tear down" >&2

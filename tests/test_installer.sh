@@ -65,7 +65,7 @@ test_t7_1() {
 }
 
 # =============================================================================
-# T7.2 — MODULE_FILES contains all 23 modules (11 installer + 12 runtime)
+# T7.2 — MODULE_FILES contains all 24 modules (11 installer + 13 runtime)
 # NOTE: this count has drifted upward over time as runtime/installer modules
 # were added (preflight/kwin_positioner/orchestrator/dex/runtime_context,
 # evsieve_management #38 D4/PR1, controller_proxy.sh #38 M1/PR2, slot_manager.sh

@@ -12,6 +12,7 @@ runtime_context.sh
 dock_detection.sh
 controller_monitor.sh
 kwin_positioner.sh
+player_notice.sh
 window_manager.sh
 controller_proxy.sh
 controlify_config.sh
