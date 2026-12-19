@@ -37,12 +37,12 @@
 #   installer/deploy.sh)
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.8 2026-12-19  #294: _snapshot_session_env survives a failing systemctl
 #   v1.7 2026-12-19  #285: reap Steam-reaper orphans by parentage; errexit fix
 #   v1.6 2026-07-19  #89: manifest parse -> read_runtime_manifest (mechanical)
 #   v1.5 2026-07-17  Fix #90: delete Phase-A prototype path + vestigial shims
 #   v1.4 2026-07-10  #45 PR3: runtime_modules.list — one manifest, sourced
 #   v1.3 2026-07-01  v1.1 batch: #43/#42 env guard, #40 fix, #15 teardown
-#   v1.2 2026-06-23  A1: wire production launchFromPlasma to nested Plasma
 
 # ── Build provenance ─────────────────────────────────────────────────────────
 # Stamped by the installer at deploy time (setup_splitscreen_launcher_script does
@@ -168,7 +168,7 @@ _snapshot_session_env() {
     for v in WAYLAND_DISPLAY DISPLAY; do
         # systemd --user still holds the gamescope value here (startplasma has not
         # clobbered it yet); fall back to our own inherited process env.
-        cur=$(systemctl --user show-environment 2>/dev/null | sed -n "s/^${v}=//p" | head -1)
+        cur=$(systemctl --user show-environment 2>/dev/null | sed -n "s/^${v}=//p" | head -1) || cur=""   # #294: a failing systemctl must not trip errexit
         [[ -z "$cur" ]] && cur="${!v:-}"
         if [[ -n "$cur" ]]; then
             echo "${v}=${cur}" >> "$_SESSION_ENV_BAK"
