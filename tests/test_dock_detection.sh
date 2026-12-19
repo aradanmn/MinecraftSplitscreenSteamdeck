@@ -10,7 +10,7 @@ set -euo pipefail
 
 readonly TEST_PASSED=0
 readonly TEST_FAILED=1
-readonly TEST_TOTAL=8
+readonly TEST_TOTAL=10
 
 # Find the repo root (parent of the tests/ directory)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
@@ -264,6 +264,60 @@ test_t1_8() {
     fi
 }
 
+# --- Test T1.9 (#293): all methods fail → no answer, return 1 (not "handheld") ---
+test_t1_9() {
+    local out rc=0
+    out=$( _detect_via_drm() { return 1; }; _detect_via_display_query() { return 1; }
+           get_display_mode 2>/dev/null ) || rc=$?
+    if (( rc == 1 )) && [[ -z "$out" ]]; then
+        echo "[PASS] T1.9 — every method failing gives no answer (rc 1), not \"handheld\""
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "[FAIL] T1.9 — expected rc 1 and no output, got rc=$rc out='$out'"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+}
+
+# --- Test T1.10 (#293): watch_display_mode keeps last good on a failed read ---
+# The detectors are stubbed from a control file; real DRM status writes only
+# wake the inotify loop. A failed read must emit nothing; a real change after
+# it must still be reported.
+test_t1_10() {
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    trap "rm -rf $tmpdir" RETURN
+    local drm_dir="$tmpdir/sys/class/drm" ctl="$tmpdir/ctl" fifo="$tmpdir/splitscreen.fifo"
+    mkdir -p "$drm_dir/card0-HDMI-A-1"
+    echo connected > "$drm_dir/card0-HDMI-A-1/status"
+    echo docked > "$ctl"
+    mkfifo "$fifo"
+    exec 7<>"$fifo"   # hold the FIFO open both ways so reads/writes never block
+    (
+        _detect_via_drm() { local m; m=$(cat "$ctl"); [[ "$m" == fail ]] && return 1; echo "$m"; }
+        _detect_via_display_query() { return 1; }
+        SPLITSCREEN_FIFO="$fifo" DOCK_DETECTION_DRM_PATH="$drm_dir" watch_display_mode
+    ) 2>/dev/null &
+    local watcher_pid=$! line="" ok=1
+    sleep 0.5
+    echo fail > "$ctl"; echo connected > "$drm_dir/card0-HDMI-A-1/status"
+    if read -r -t 4 line <&7; then ok=0; echo "  T1.10: failed read emitted '$line'"; fi
+    echo handheld > "$ctl"; echo disconnected > "$drm_dir/card0-HDMI-A-1/status"
+    line=""
+    read -r -t 5 line <&7 || true
+    [[ "$line" == "DISPLAY_MODE_CHANGE handheld" ]] || { ok=0; echo "  T1.10: real change gave '$line'"; }
+    _kill_tree_t() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do _kill_tree_t "$c"; done; kill "$1" 2>/dev/null || true; }
+    _kill_tree_t "$watcher_pid"
+    wait "$watcher_pid" 2>/dev/null || true
+    exec 7<&-
+    if (( ok )); then
+        echo "[PASS] T1.10 — a failed read keeps the last good mode; a real change is still reported"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+    else
+        echo "[FAIL] T1.10 — see above"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+    fi
+}
+
 # --- Run all tests ---
 run_all_tests() {
     echo "=== dock_detection test suite ==="
@@ -276,6 +330,8 @@ run_all_tests() {
     test_t1_6
     test_t1_7
     test_t1_8
+    test_t1_9
+    test_t1_10
     echo ""
 
     local total=$((TESTS_PASSED + TESTS_FAILED))
