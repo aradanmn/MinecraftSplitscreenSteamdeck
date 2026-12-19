@@ -33,7 +33,6 @@ set -euo pipefail
 #
 # Globals PROVIDED:
 #   CONTROLLER_MONITOR_DEFAULT_PROC_PATH — readonly, default /proc path
-#   CONTROLLER_MONITOR_DEBOUNCE_MS       — readonly, add-event debounce window
 #   CONTROLLER_MONITOR_DECK_BUILTIN_PRODUCT — readonly, 1205 (#274)
 #   CONTROLLER_MONITOR_STEAM_VENDOR/PRODUCT — readonly legacy aliases for
 #     MCSS_STEAM_VENDOR_ID/PRODUCT_ID (one-release deprecation; see below)
@@ -44,8 +43,8 @@ set -euo pipefail
 #   internally: CONTROLLER_MONITOR_STEAM_VENDOR/PRODUCT (this module's own
 #   readonly copies of the MCSS_* ids). Test-only overrides listed below in
 #   Environment overrides: CONTROLLER_MONITOR_UDEVADM_CMD,
-#   CONTROLLER_MONITOR_SKIP_INITIAL_EMIT, CONTROLLER_MONITOR_DEBOUNCE_MS,
-#   PROC_INPUT_DEVICES, INPUTPLUMBER_DBUS_AVAILABLE.
+#   CONTROLLER_MONITOR_SKIP_INITIAL_EMIT, PROC_INPUT_DEVICES,
+#   INPUTPLUMBER_DBUS_AVAILABLE.
 #
 # Inputs:  /proc/bus/input/devices, `udevadm monitor` events, InputPlumber
 #          D-Bus (referenced by the env override name; not queried directly
@@ -62,9 +61,9 @@ set -euo pipefail
 #                                     nodes; "0" = legacy virtual mapper (escape hatch)
 #   CONTROLLER_MONITOR_SKIP_INITIAL_EMIT — "1" = baseline already-connected
 #                                     pads without emitting CONTROLLER_ADD
-#   CONTROLLER_MONITOR_DEBOUNCE_MS  — override the add-event debounce window
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.7 2026-12-19  #291: removed the add debounce (never worked; would hide pads)
 #   v1.6 2026-12-19  #274: steam_controller_present (query, message only)
 #   v1.5 2026-07-19  #38 PR3: parse_input_device_blocks field 8 (uniq);
 #                    threaded (inert) through every read site + CONTROLLER_ADD
@@ -73,8 +72,6 @@ set -euo pipefail
 #                    runtime_context.sh
 #   v1.2 2026-07-06  dex backend temp lifecycle; Java-25/MC-26.x support
 #                    (#19, #28, #48)
-#   v1.1 2026-06-26  Raw external-js binding promoted to DEFAULT; VALIDATED
-#                    on a Deck with 4 DS4s
 # =============================================================================
 
 # #45: slot count, Deck vendor/product ids, and the raw-binding flag are owned
@@ -90,7 +87,6 @@ source "$(dirname "${BASH_SOURCE[0]}")/runtime_context.sh"
 # modules are re-sourceable within one process, so an unguarded readonly
 # would abort on the second source.
 if [[ -z "${_CONTROLLER_MONITOR_CONSTANTS_LOCKED:-}" ]]; then
-    readonly CONTROLLER_MONITOR_DEBOUNCE_MS=500
     readonly CONTROLLER_MONITOR_DEFAULT_PROC_PATH="/proc/bus/input/devices"
     # #274: the Steam Deck's built-in controls (28de:1205). Not a "Steam
     # Controller" for steam_controller_present: on a Deck it is always there.
@@ -103,11 +99,6 @@ if [[ ! -v CONTROLLER_MONITOR_STEAM_VENDOR ]]; then
     readonly CONTROLLER_MONITOR_STEAM_VENDOR="$MCSS_STEAM_VENDOR_ID"
     readonly CONTROLLER_MONITOR_STEAM_PRODUCT="$MCSS_STEAM_PRODUCT_ID"
 fi
-
-# --- Internal data structures ---
-# We maintain a global associative array (bash 4+) for debounce tracking.
-# Keys are event node paths, values are epoch milliseconds of last add.
-declare -A _CONTROLLER_MONITOR_DEBOUNCE_MAP
 
 # _get_epoch_ms: Return current time in milliseconds since epoch.
 _get_epoch_ms() {
@@ -811,8 +802,7 @@ get_controller_by_index() {
 # Inputs:
 #   $1 — mode
 #   $2 — space-separated list of previously seen event nodes (by path)
-#   Globals: SPLITSCREEN_FIFO (read), _CONTROLLER_MONITOR_DEBOUNCE_MAP
-#     (read/write)
+#   Globals: SPLITSCREEN_FIFO (read)
 # Outputs:
 #   stdout — the authoritative current event-node set (space-separated) —
 #     the caller's next prev_nodes baseline (see N16/H1 above)
@@ -854,16 +844,9 @@ _check_devices_changed() {
             fi
         done
         if (( found == 0 )); then
-            # Check debounce
-            local now_ms
-            now_ms=$(_get_epoch_ms)
-            local last_ms="${_CONTROLLER_MONITOR_DEBOUNCE_MAP["$ev"]:-0}"
-            if (( now_ms - last_ms <= CONTROLLER_MONITOR_DEBOUNCE_MS )); then
-                echo "[controller_monitor] Debounced add event for $ev (${CONTROLLER_MONITOR_DEBOUNCE_MS}ms window)" >&2
-                continue
-            fi
-            _CONTROLLER_MONITOR_DEBOUNCE_MAP["$ev"]=$now_ms
-
+            # #291: no add debounce. The prev_nodes diff already de-duplicates,
+            # and a debounced node would have entered the baseline un-emitted
+            # (a fast remove→add would never spawn/resume).
             local js_node phys_vendor phys_product phys_uniq
             js_node=$(echo "${current_nodes[$ev]}" | awk '{print $2}')
             phys_vendor=$(echo "${current_nodes[$ev]}" | awk '{print $3}')
@@ -886,8 +869,6 @@ _check_devices_changed() {
         if [[ -z "${current_nodes["$pev"]:-}" ]]; then
             echo "[controller_monitor] Controller removed: $pev" >&2
             echo "CONTROLLER_REMOVE $pev" >> "$fifo"
-            # Clear debounce entry
-            unset '_CONTROLLER_MONITOR_DEBOUNCE_MAP[$pev]'
         fi
     done
 
