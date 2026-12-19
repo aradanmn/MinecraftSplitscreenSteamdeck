@@ -37,12 +37,12 @@
 #   installer/deploy.sh)
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.7 2026-12-19  #285: reap Steam-reaper orphans by parentage; errexit fix
 #   v1.6 2026-07-19  #89: manifest parse -> read_runtime_manifest (mechanical)
 #   v1.5 2026-07-17  Fix #90: delete Phase-A prototype path + vestigial shims
 #   v1.4 2026-07-10  #45 PR3: runtime_modules.list — one manifest, sourced
 #   v1.3 2026-07-01  v1.1 batch: #43/#42 env guard, #40 fix, #15 teardown
 #   v1.2 2026-06-23  A1: wire production launchFromPlasma to nested Plasma
-#   v1.1 2026-06-19  Phase B test-mode entry point (testPlasma, lifecycle test)
 
 # ── Build provenance ─────────────────────────────────────────────────────────
 # Stamped by the installer at deploy time (setup_splitscreen_launcher_script does
@@ -647,8 +647,66 @@ _end_nested_session() {
                 kill -"$sig" "$_pid" 2>/dev/null || true
             done
         done
-        [ "$sig" = TERM ] && sleep 1
+        # #285: was `[ "$sig" = TERM ] && sleep 1` as the loop's LAST command — on
+        # the KILL pass the test fails, the function returned 1, and the errexit
+        # that leaks in from the sourced modules killed the supervisor right after
+        # its first reap pass (the "#60 residual: supervisor vanished" mystery).
+        if [ "$sig" = TERM ]; then sleep 1; fi
     done
+    return 0
+}
+
+# _mcss_ppid_of: parent PID of $1 from /proc/<pid>/stat (comm may contain
+# spaces/parens, so split after the LAST ") "). Prints nothing if unreadable.
+_mcss_ppid_of() {
+    local _stat
+    _stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+    _stat=${_stat##*) }
+    # shellcheck disable=SC2086  # deliberate word split of the stat fields
+    set -- $_stat
+    echo "${2:-}"
+}
+
+# _mcss_steam_reaper_pid: the PID of Steam's per-launch `reaper SteamLaunch`
+# process if it is an ancestor of this process (walks at most 8 levels up).
+# Steam starts one reaper per game launch and waits until ALL its descendants
+# are gone before it returns to the library, so its tree is exactly "this
+# launch". Inputs: none. Outputs: stdout — reaper PID; return 1 if none.
+_mcss_steam_reaper_pid() {
+    local _pid="${BASHPID:-$$}" _i _cmd
+    for _i in 1 2 3 4 5 6 7 8; do
+        _pid=$(_mcss_ppid_of "$_pid")
+        [[ -n "$_pid" && "$_pid" -gt 1 ]] || return 1
+        _cmd=$(tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null) || continue
+        if [[ "$_cmd" == *"/reaper SteamLaunch "* || "$_cmd" == "reaper SteamLaunch "* ]]; then
+            echo "$_pid"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# _mcss_reaper_leftovers: direct children of reaper $1 that are NOT on this
+# process's own ancestor chain — i.e. the nested session's processes that were
+# re-parented to the reaper when their parent (dbus-run-session) exited.
+# #285: these are found by PARENTAGE, not by reading /proc/<pid>/environ:
+# kwin_wayland runs with raised capabilities, so its environ is root-only and
+# _mcss_own_run_pids can never claim it — it survived every reap and kept
+# Steam on "Abort game". The reaper's tree is this launch's alone, so this is
+# still "kill only what we started", with no name matching.
+# Inputs: $1 — reaper PID. Outputs: stdout — one PID per line; return 0.
+_mcss_reaper_leftovers() {
+    local _reaper="$1" _pid _chain=" " _child
+    _pid="${BASHPID:-$$}"
+    while [[ -n "$_pid" && "$_pid" != "$_reaper" && "$_pid" -gt 1 ]]; do
+        _chain+="$_pid "
+        _pid=$(_mcss_ppid_of "$_pid")
+    done
+    for _child in $(pgrep -P "$_reaper" 2>/dev/null || true); do
+        [[ "$_chain" == *" $_child "* ]] && continue
+        echo "$_child"
+    done
+    return 0
 }
 
 # _supervise_reap_nested_session: OUTSIDE-the-session supervisor for #15/D6.
@@ -683,6 +741,12 @@ _supervise_reap_nested_session() {
     if [[ "${MCSS_ENV_CONTEXT:-}" == "gamescope" ]] && command -v systemctl >/dev/null 2>&1; then
         systemctl --user stop plasma-workspace.target 2>/dev/null || true
     fi
+    # #285: Steam's per-launch reaper, if we run under one. Its other children are
+    # the nested session's orphans (kwin_wayland, session dbus-daemon, portals,
+    # at-spi, dconf) once dbus-run-session has exited.
+    local _reaper="" _p
+    _reaper=$(_mcss_steam_reaper_pid) || _reaper=""
+    echo "[supervise_reap] steam reaper: ${_reaper:-none}" >> "$LOG"
     while (( _tries < _max_tries )); do
         # If the dbus-run-session/startplasma-wayland top-level process itself is still
         # alive (it may never exit on its own — see the bounded-wait comment above),
@@ -690,10 +754,20 @@ _supervise_reap_nested_session() {
         if [[ -n "$_session_pid" ]] && kill -0 "$_session_pid" 2>/dev/null; then
             _kill_tree "$_session_pid" TERM
         fi
+        if [[ -n "$_reaper" ]]; then
+            for _p in $(_mcss_reaper_leftovers "$_reaper"); do
+                _kill_tree "$_p" TERM
+            done
+        fi
         _end_nested_session
         sleep 1
         if [[ -n "$_session_pid" ]] && kill -0 "$_session_pid" 2>/dev/null; then
             _kill_tree "$_session_pid" KILL
+        fi
+        if [[ -n "$_reaper" ]]; then
+            for _p in $(_mcss_reaper_leftovers "$_reaper"); do
+                _kill_tree "$_p" KILL
+            done
         fi
         # #60: completion check scoped to OUR OWN run's tree — a name-wide pgrep
         # here sees a CONCURRENT newer session's processes and keeps this loop
@@ -705,6 +779,9 @@ _supervise_reap_nested_session() {
                 break
             fi
         done
+        if [[ -z "$_left" && -n "$_reaper" && -n "$(_mcss_reaper_leftovers "$_reaper")" ]]; then
+            _left="reaper children: $(_mcss_reaper_leftovers "$_reaper" | tr '\n' ' ')"
+        fi
         if [[ -z "$_left" ]]; then
             echo "[supervise_reap] own nested-session tree confirmed clean after $((_tries + 1)) pass(es)" >> "$LOG"
             return 0
