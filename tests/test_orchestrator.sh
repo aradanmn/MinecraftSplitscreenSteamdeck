@@ -36,7 +36,7 @@ set -euo pipefail
 # Run: bash tests/test_orchestrator.sh   (safe to run un-namespaced)
 # =============================================================================
 
-readonly TEST_TOTAL=9
+readonly TEST_TOTAL=10
 
 # Fixture PIDs for the mock state-file JSON below. teardown_instance (in
 # modules/instance_lifecycle.sh) sends process-GROUP kills — kill -TERM
@@ -353,11 +353,47 @@ test_t6_5() {
 # #103: was `awk '/^cleanup\(\)/,/^}/' minecraftSplitscreen.sh` — cleanup() moved
 # to modules/orchestrator.sh. Inspect the LOADED function body instead.
 test_t6_6() {
-    if declare -f cleanup 2>/dev/null | grep -q '_WATCHDOG_PID'; then
-        _pass "T6.6 — cleanup() references _WATCHDOG_PID (kills the watchdog)"
+    # #290: behaviour, not text — real processes this test starts stand in for
+    # the three monitors (one with a child, like the dock monitor's inotifywait).
+    local w c d dchild tmpdir ok=1
+    tmpdir=$(mktemp -d)
+    ( trap '' TERM; exec sleep 300 ) & w=$!   # ignores TERM: proves the KILL pass
+    sleep 300 & c=$!
+    bash -c 'sleep 300 & echo $! > "$0"; wait' "$tmpdir/child" & d=$!
+    local i; for i in 1 2 3 4 5 6 7 8 9 10; do [[ -s "$tmpdir/child" ]] && break; sleep 0.1; done
+    dchild=$(cat "$tmpdir/child" 2>/dev/null)
+    local vars
+    vars=$( _WATCHDOG_PID=$w; _CONTROLLER_MONITOR_PID=$c; _DOCK_MONITOR_PID=$d
+            _stop_monitors >/dev/null 2>&1
+            echo "${_WATCHDOG_PID}|${_CONTROLLER_MONITOR_PID}|${_DOCK_MONITOR_PID}" )
+    sleep 0.3
+    local p; for p in $w $c $d $dchild; do kill -0 "$p" 2>/dev/null && { ok=0; kill -KILL "$p" 2>/dev/null; }; done
+    rm -rf "$tmpdir"
+    if (( ok )) && [[ "$vars" == "||" ]] && declare -f cleanup | grep -q '_stop_monitors'; then
+        _pass "T6.6 — _stop_monitors kills all three monitors (+ children) and clears their PIDs; cleanup() uses it"
     else
-        _fail "T6.6" "_WATCHDOG_PID not found in the loaded cleanup() definition"
+        _fail "T6.6" "all-dead=$ok vars='$vars'"
     fi
+}
+
+# =============================================================================
+# T6.10 — #290: CONTROLLER_ADD is ignored in handheld mode
+# =============================================================================
+test_t6_10() {
+    local tmpdir out rc=0
+    tmpdir=$(mktemp -d)
+    out=$( (
+        export MCSS_MODE=handheld
+        _launch_slot() { touch "$tmpdir/spawned"; }
+        slot_claim() { touch "$tmpdir/spawned"; echo "SPAWN 2"; }
+        _handle_msg "CONTROLLER_ADD /dev/input/event90 /dev/input/js90 054c 09cc aa:bb:cc:dd:ee:ff"
+    ) 2>&1 ) || rc=$?
+    if (( rc == 0 )) && [[ ! -e "$tmpdir/spawned" && "$out" == *"Ignoring CONTROLLER_ADD in handheld mode"* ]]; then
+        _pass "T6.10 — CONTROLLER_ADD in handheld mode spawns nothing (#290)"
+    else
+        _fail "T6.10" "rc=$rc spawned=$([[ -e "$tmpdir/spawned" ]] && echo yes || echo no)"
+    fi
+    rm -rf "$tmpdir"
 }
 
 # =============================================================================
@@ -551,6 +587,7 @@ test_t6_6
 test_t6_7
 test_t6_8
 test_t6_9
+test_t6_10
 echo ""
 echo "$TESTS_PASSED/$TEST_TOTAL tests passed."
 
