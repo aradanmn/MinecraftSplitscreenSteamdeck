@@ -29,6 +29,7 @@ set -euo pipefail
 #   DOCK_DETECTION_DRM_PATH  — override /sys/class/drm path (for testing)
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.3 2026-12-19  #293: failed detection = unknown (rc 1), watcher keeps last good
 #   v1.2 2026-07-15  Fix #51 (D17): mcss_query_displays shared display-query
 #                    parser (H14)
 #   v1.1 2026-07-01  v1.1 batch: FIFO broken-pipe tolerance, watchdog trap,
@@ -154,9 +155,12 @@ _detect_via_display_query() {
 # then the display-query fallback.
 # Inputs: Globals: SPLITSCREEN_MODE (override, read)
 # Outputs:
-#   stdout — "handheld" or "docked"
-#   return — always 0 (falls back to "handheld" if all methods fail); 1 only
-#     if SPLITSCREEN_MODE is set to an invalid value
+#   stdout — "handheld" or "docked"; nothing when no method could read
+#   return — 0 on an answer; 1 if every method failed or SPLITSCREEN_MODE is
+#     invalid. #293: a failed read is "don't know", never "handheld" — in a
+#     docked session "handheld" starts the undock path (players 2-4 closed).
+#     Callers keep their last good mode (watch_display_mode) or their own
+#     startup default (main, _ensure_state_file).
 get_display_mode() {
     # Environment variable override
     if [[ -n "${SPLITSCREEN_MODE:-}" ]]; then
@@ -184,10 +188,9 @@ get_display_mode() {
         return 0
     fi
 
-    # All methods failed — default to handheld
-    echo "[dock_detection] All detection methods failed, defaulting to handheld" >&2
-    echo "handheld"
-    return 0
+    # All methods failed — say so; the caller decides (#293, fail open)
+    echo "[dock_detection] All detection methods failed — mode unknown" >&2
+    return 1
 }
 
 # is_handheld: Return exit code 0 if handheld, 1 if docked.
@@ -223,7 +226,8 @@ watch_display_mode() {
     fi
 
     local current_mode
-    current_mode=$(get_display_mode)
+    # #293: unknown at start → assume the session's own mode (keep last good)
+    current_mode=$(get_display_mode) || current_mode="${MCSS_MODE:-}"
 
     if command -v inotifywait >/dev/null 2>&1 && [[ -d "$drm_path" ]]; then
         echo "[dock_detection] Using inotifywait on $drm_path for display change detection" >&2
@@ -243,7 +247,7 @@ watch_display_mode() {
             # Debounce: brief sleep then check
             sleep 0.5
             local new_mode
-            new_mode=$(get_display_mode)
+            new_mode=$(get_display_mode) || continue   # #293: unknown → keep last good
             if [[ "$new_mode" != "$current_mode" ]]; then
                 echo "[dock_detection] Display mode changed: $current_mode → $new_mode" >&2
                 echo "DISPLAY_MODE_CHANGE $new_mode" >> "$fifo" || true  # H6: tolerate broken pipe
@@ -255,7 +259,7 @@ watch_display_mode() {
         while true; do
             sleep "$DOCK_DETECTION_POLL_INTERVAL_S"
             local new_mode
-            new_mode=$(get_display_mode)
+            new_mode=$(get_display_mode) || continue   # #293: unknown → keep last good
             if [[ "$new_mode" != "$current_mode" ]]; then
                 echo "[dock_detection] Display mode changed: $current_mode → $new_mode" >&2
                 echo "DISPLAY_MODE_CHANGE $new_mode" >> "$fifo" || true  # H6: tolerate broken pipe
