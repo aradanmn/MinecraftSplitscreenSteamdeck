@@ -19,9 +19,10 @@
 #                                         stdout contract (prompts on stdin)
 #   get_fabric_version()               — sets FABRIC_VERSION; no stdout
 #                                         contract (print_* progress only)
-#   get_lwjgl_version()                — sets LWJGL_VERSION; no stdout
-#                                         contract (print_* progress only)
-#   get_lwjgl_version_by_mapping(mc)   — stdout: LWJGL version string
+#   get_lwjgl_version()                — sets LWJGL_VERSION from PolyMC's
+#                                         metadata; return 1 (with an error
+#                                         naming the URL) if PolyMC lacks it
+#   (Internal: _polymc_meta_versions, _polymc_installable_filter.)
 #
 # Globals PROVIDED (set here, read elsewhere):
 #   MC_VERSION                — set by get_minecraft_version
@@ -39,20 +40,24 @@
 #                                                to support this mod too"
 #   MODRINTH_API_BASE, CURSEFORGE_API_BASE    — API base URLs (installer)
 #   FABRIC_META_BASE                          — Fabric Meta API base
+#   POLYMC_META_BASE                          — PolyMC metadata server base
+#                                                (#275: the launcher downloads
+#                                                every component from here)
 #
 # Inputs:  Mojang version manifest (piston-meta.mojang.com), Modrinth API,
-#          CurseForge API, Fabric Meta API
+#          CurseForge API, Fabric Meta API, PolyMC metadata
 # Outputs: print_* progress/status to stdout/stderr; version data to stdout
 #          where noted above
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.5 2026-12-19  #275: offer only versions PolyMC's metadata has; LWJGL
+#                    from PolyMC metadata, no mapping table or silent fallback
 #   v1.4 2026-07-30  #91: lwjgl_management.sh folded in — all three "MC version
 #                    -> pinned tool version" ladders now live here
 #   v1.3 2026-07-17  Standard perf mod set; #47/#88 shared match policy
 #   v1.2 2026-07-15  #51 D14: fetch_url/fetch_url_status transport adopted
 #   v1.1 2026-07-10  #45 PR3: API base constants adopted
 #   v1.0 2026-06-23  KWin does splitscreen tiling; mod no longer required
-#   v0.1 2025-06-27  Initial extraction from monolith
 # =============================================================================
 
 # get_supported_minecraft_versions: Check what Minecraft versions support
@@ -97,6 +102,35 @@ get_supported_minecraft_versions() {
         readarray -t all_versions <<< "$mojang_versions"
         all_versions=("${all_versions[@]:0:20}")
     fi
+
+    # #275: PolyMC downloads Minecraft and the Fabric intermediary mappings
+    # from its own metadata server, which can lag Mojang by days (26.4 was
+    # offered and picked on 2026-12-16 while PolyMC's meta returned 404, so
+    # the game never started). Offer only versions PolyMC can serve. No
+    # fallback: if the lists cannot be read, the installer cannot know.
+    local polymc_mc polymc_intermediary
+    if ! polymc_mc=$(_polymc_meta_versions "net.minecraft") \
+        || ! polymc_intermediary=$(_polymc_meta_versions "net.fabricmc.intermediary"); then
+        print_error "Could not read PolyMC's version lists:" >&2
+        print_error "  ${POLYMC_META_BASE}/net.minecraft/index.json" >&2
+        print_error "  ${POLYMC_META_BASE}/net.fabricmc.intermediary/index.json" >&2
+        print_error "The launcher downloads Minecraft from there, so no version can be chosen without them." >&2
+        return 1
+    fi
+    local installable
+    installable=$(_polymc_installable_filter "$polymc_mc" "$polymc_intermediary" \
+        "${all_versions[@]}")
+    local v
+    for v in "${all_versions[@]}"; do
+        if ! grep -qxF -- "$v" <<< "$installable"; then
+            print_info "    ❌ $v - not in PolyMC's metadata yet (the launcher cannot download it)" >&2
+        fi
+    done
+    if [[ -z "$installable" ]]; then
+        print_error "None of the recent Minecraft releases are in PolyMC's metadata (${POLYMC_META_BASE}/net.minecraft/index.json)." >&2
+        return 1
+    fi
+    readarray -t all_versions <<< "$installable"
     
     print_info "Checking compatibility for required splitscreen mods..." >&2
     
@@ -162,6 +196,43 @@ get_supported_minecraft_versions() {
     
     # Return the supported versions array (to stdout only)
     printf '%s\n' "${supported_versions[@]}"
+}
+
+# _polymc_meta_versions: List the versions PolyMC's metadata server has for
+# one component (#275).
+# Inputs:
+#   $1 — component uid (e.g. "net.minecraft", "net.fabricmc.intermediary")
+#   Globals: POLYMC_META_BASE (read)
+# Outputs:
+#   stdout — one version per line, in the server's order
+#   return — 1 if the index could not be fetched or listed no versions
+_polymc_meta_versions() {
+    local uid="$1" body versions
+    body=$(fetch_url "${POLYMC_META_BASE}/${uid}/index.json" - 2>/dev/null) || body=""
+    versions=$(jq -r '.versions[]?.version // empty' <<< "$body" 2>/dev/null) || versions=""
+    [[ -n "$versions" ]] || return 1
+    printf '%s\n' "$versions"
+}
+
+# _polymc_installable_filter: Keep the candidate Minecraft versions that
+# PolyMC can install with Fabric: listed in both its net.minecraft and
+# net.fabricmc.intermediary indexes. Pure; order of the candidates is kept.
+# Inputs:
+#   $1 — newline-separated net.minecraft versions
+#   $2 — newline-separated net.fabricmc.intermediary versions
+#   $3... — candidate versions, newest first
+# Outputs:
+#   stdout — installable candidates, one per line (may be empty)
+_polymc_installable_filter() {
+    local mc_list="$1" intermediary_list="$2"
+    shift 2
+    local v
+    for v in "$@"; do
+        [[ -n "$v" ]] || continue
+        grep -qxF -- "$v" <<< "$mc_list" || continue
+        grep -qxF -- "$v" <<< "$intermediary_list" || continue
+        printf '%s\n' "$v"
+    done
 }
 
 # check_mod_version_compatibility: Check if a specific mod supports a
@@ -392,114 +463,83 @@ get_minecraft_version() {
 }
 
 # get_fabric_version: Fetch the latest Fabric loader version from the
-# official Fabric Meta API. Fabric loader provides the mod loading framework.
+# official Fabric Meta API and check that PolyMC's metadata has it (#275:
+# PolyMC downloads the loader from its own server, not from Fabric).
 # Outputs:
-#   side effect — sets global FABRIC_VERSION (falls back to a known-stable
-#                 version on API failure)
+#   side effect — sets global FABRIC_VERSION
+#   return — 1 (with an error naming the URL) if Fabric Meta cannot be read
+#            or PolyMC's metadata lacks that loader. The old silent fallback
+#            to a fixed 0.16.9 is gone: that loader is too old for current
+#            mods, so the install "succeeded" with a game that could not start.
 get_fabric_version() {
     print_progress "Detecting latest Fabric loader version..."
-    
-    # Query Fabric Meta API for the latest loader version
+    FABRIC_VERSION=""
+
+    local loader_url="${FABRIC_META_BASE}/versions/loader" loader
     # Fix #51 (D14): fetch_url replaces the bare curl call.
-    FABRIC_VERSION=$(fetch_url "${FABRIC_META_BASE}/versions/loader" - \
-        | jq -r '.[0].version' 2>/dev/null)
-    
-    # Fallback to known stable version if API call fails
-    if [[ -z "$FABRIC_VERSION" || "$FABRIC_VERSION" == "null" ]]; then
-        print_warning "Could not detect latest Fabric version, using fallback"
-        FABRIC_VERSION="0.16.9"  # Known stable version that works with most mods
+    loader=$(fetch_url "$loader_url" - 2>/dev/null \
+        | jq -r '.[0].version // empty' 2>/dev/null) || loader=""
+    if ! [[ "$loader" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+        print_error "Could not read the latest Fabric loader version from $loader_url"
+        return 1
     fi
-    
+
+    local polymc_url="${POLYMC_META_BASE}/net.fabricmc.fabric-loader/${loader}.json" code
+    code=$(fetch_url_status "$polymc_url" /dev/null)
+    if [[ "$code" != "200" ]]; then
+        print_error "PolyMC's metadata does not have Fabric loader $loader yet (HTTP $code): $polymc_url"
+        print_error "Try the installer again later."
+        return 1
+    fi
+
+    FABRIC_VERSION="$loader"
     print_success "Using Fabric loader version: $FABRIC_VERSION"
 }
 
 # =============================================================================
 # LWJGL resolution (#91: folded in from lwjgl_management.sh)
 # =============================================================================
-# This module is the home for every "Minecraft version -> pinned tool version"
-# mapping. Fabric and LWJGL live here; java_management.sh keeps the Java-major
-# ladder because it also owns JDK discovery and install, and its
-# _mc_version_to_java_major already cross-references the LWJGL table below —
-# the two yearly-scheme regexes must stay in step.
-#
-# validate_lwjgl_version() was NOT carried over: it had zero callers anywhere in
-# the repo or tests (the 2026-07-17 audit flagged it, and re-verified at merge).
+# #275: the LWJGL version comes from PolyMC's metadata for the chosen Minecraft
+# version, the same file the launcher reads at start. The old sources are gone:
+# Fabric Meta's /versions/game has no .lwjgl field (the lookup was always
+# empty), and the static MC -> LWJGL table pinned every 26.x to 3.4.1, which
+# Sodium for 26.3 rejects ("Required version: 3.4.3").
 # =============================================================================
 
 # Global variable to store detected LWJGL version (PROVIDED — see header).
 LWJGL_VERSION=""
 
-# get_lwjgl_version: Detect the appropriate LWJGL version for MC_VERSION.
-# Tries the Fabric Meta API first, then falls back to
-# get_lwjgl_version_by_mapping, then a hardcoded default.
+# get_lwjgl_version: Read the LWJGL 3 version for MC_VERSION from PolyMC's
+# metadata (net.minecraft/<ver>.json: requires[] uid org.lwjgl3, suggests or
+# equals) and check that org.lwjgl3/<that>.json exists.
 # Inputs:
-#   Globals: MC_VERSION (read), FABRIC_META_BASE (read)
+#   Globals: MC_VERSION (read), POLYMC_META_BASE (read)
 # Outputs:
-#   side effect — sets global LWJGL_VERSION (this IS the return channel;
-#                 not called via command substitution, so its print_*
-#                 progress text on stdout is never captured)
+#   side effect — sets global LWJGL_VERSION (empty on failure)
+#   return — 1 (with an error naming the URL) if PolyMC's metadata lacks the
+#            Minecraft version, names no LWJGL 3, or lacks that LWJGL
 get_lwjgl_version() {
-    print_progress "Detecting LWJGL version for Minecraft $MC_VERSION..."
-    
-    # First try to get LWJGL version from Fabric Meta API
-    local fabric_game_url="${FABRIC_META_BASE}/versions/game"
-    local temp_file="/tmp/fabric_versions_$$.json"
-    
-    # Fix #51 (D14): fetch_url replaces the duplicated wget/curl branches.
-    if fetch_url "$fabric_game_url" "$temp_file" 2>/dev/null; then
-        if command -v jq >/dev/null 2>&1 && [[ -s "$temp_file" ]]; then
-            # Try to find LWJGL version for our Minecraft version
-            LWJGL_VERSION=$(jq -r --arg mc_ver "$MC_VERSION" '
-                .[] | select(.version == $mc_ver) | .lwjgl // empty
-            ' "$temp_file" 2>/dev/null)
-        fi
-    fi
-    
-    # Clean up temp file
-    [[ -f "$temp_file" ]] && rm -f "$temp_file"
-    
-    # If API lookup failed, use version mapping logic
-    if [[ -z "$LWJGL_VERSION" || "$LWJGL_VERSION" == "null" ]]; then
-        LWJGL_VERSION=$(get_lwjgl_version_by_mapping "$MC_VERSION")
-    fi
-    
-    # Final fallback
-    if [[ -z "$LWJGL_VERSION" ]]; then
-        print_warning "Could not detect LWJGL version, using fallback"
-        LWJGL_VERSION="3.4.1"
-    fi
-    
-    print_success "Using LWJGL version: $LWJGL_VERSION"
-}
+    print_progress "Reading the LWJGL version for Minecraft $MC_VERSION from PolyMC's metadata..."
+    LWJGL_VERSION=""
 
-# get_lwjgl_version_by_mapping: Map a Minecraft version to its LWJGL version
-# via a static, ordered range table (used when the Fabric Meta API lookup in
-# get_lwjgl_version fails or has no entry for this MC version).
-# Inputs:
-#   $1 — mc_version (e.g., "1.21.3", or "26.1" 2026 yearly scheme)
-# Outputs:
-#   stdout — LWJGL version string (e.g., "3.4.1")
-get_lwjgl_version_by_mapping() {
-    local mc_version="$1"
-    
-    # LWJGL version mapping based on Minecraft releases
-    # Source: https://minecraft.wiki/w/Tutorials/Update_LWJGL
-    # MC 26.x.x is the new (2026) versioning scheme; 3.4.1 required by Sodium.
-    if [[ "$mc_version" =~ ^[2-9][0-9]+\. ]]; then
-        echo "3.4.1"  # MC 26.x.x+ (new 2026 versioning) uses LWJGL 3.4.1
-    elif [[ "$mc_version" =~ ^1\.2[1-9](\.|$) ]]; then
-        echo "3.4.1"  # MC 1.21+ uses LWJGL 3.4.1 (Sodium requirement)
-    elif [[ "$mc_version" =~ ^1\.(19|20)(\.|$) ]]; then
-        echo "3.3.1"  # MC 1.19-1.20 uses LWJGL 3.3.1
-    elif [[ "$mc_version" =~ ^1\.18(\.|$) ]]; then
-        echo "3.2.2"  # MC 1.18 uses LWJGL 3.2.2
-    elif [[ "$mc_version" =~ ^1\.(16|17)(\.|$) ]]; then
-        echo "3.2.1"  # MC 1.16-1.17 uses LWJGL 3.2.1
-    elif [[ "$mc_version" =~ ^1\.(14|15)(\.|$) ]]; then
-        echo "3.1.6"  # MC 1.14-1.15 uses LWJGL 3.1.6
-    elif [[ "$mc_version" =~ ^1\.13(\.|$) ]]; then
-        echo "3.1.2"  # MC 1.13 uses LWJGL 3.1.2
-    else
-        echo "3.3.3"  # Default to latest for unknown versions
+    local mc_url="${POLYMC_META_BASE}/net.minecraft/${MC_VERSION}.json" body lwjgl
+    body=$(fetch_url "$mc_url" - 2>/dev/null) || body=""
+    lwjgl=$(jq -r '[.requires[]? | select(.uid == "org.lwjgl3")
+                    | (.suggests // .equals // empty)][0] // empty' \
+        <<< "$body" 2>/dev/null) || lwjgl=""
+    # Parse at the boundary: the value is written into mmc-pack.json as-is.
+    if ! [[ "$lwjgl" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+        print_error "PolyMC's metadata names no LWJGL 3 version for Minecraft $MC_VERSION: $mc_url"
+        return 1
     fi
+
+    local lwjgl_url="${POLYMC_META_BASE}/org.lwjgl3/${lwjgl}.json" code
+    code=$(fetch_url_status "$lwjgl_url" /dev/null)
+    if [[ "$code" != "200" ]]; then
+        print_error "PolyMC's metadata does not have LWJGL $lwjgl (HTTP $code): $lwjgl_url"
+        return 1
+    fi
+
+    LWJGL_VERSION="$lwjgl"
+    print_success "Using LWJGL version: $LWJGL_VERSION (from PolyMC's metadata for Minecraft $MC_VERSION)"
 }

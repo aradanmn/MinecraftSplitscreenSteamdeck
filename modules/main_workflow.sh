@@ -100,8 +100,10 @@ main() {
     get_minecraft_version         # Determine target Minecraft version (user choice or latest)
     detect_java                   # Automatically detect, install, and configure correct Java version for selected Minecraft version
     configure_polymc_defaults     # Write launcher defaults so Quick Setup wizard is skipped
-    get_fabric_version           # Get compatible Fabric loader version from API
-    get_lwjgl_version            # Detect appropriate LWJGL version for Minecraft version
+    # #275: both stop the install with an error naming the URL when PolyMC's
+    # metadata lacks the piece; no silent fallback to a version that cannot start.
+    get_fabric_version || exit 1 # Latest Fabric loader, checked against PolyMC's metadata
+    get_lwjgl_version || exit 1  # LWJGL from PolyMC's metadata for the chosen version
     
     # =============================================================================
     # OFFLINE ACCOUNTS CONFIGURATION

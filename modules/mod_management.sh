@@ -1893,8 +1893,8 @@ prompt_custom_mods() {
                 fi
                 detect_java
                 configure_polymc_defaults
-                get_fabric_version
-                get_lwjgl_version
+                get_fabric_version || exit 1   # #275: no silent fallback
+                get_lwjgl_version || exit 1
 
                 # Reset runtime mod arrays and recompute compatibility for the new MC version.
                 SUPPORTED_MODS=()

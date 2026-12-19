@@ -16,7 +16,7 @@
 #
 # This file DEFINES the installer globals world (see the GLOBAL VARIABLES
 # block below). Globals PROVIDED: REPO_REF, MCSS_REPO_RAW_URL,
-# MODRINTH_API_BASE, CURSEFORGE_API_BASE, FABRIC_META_BASE,
+# MODRINTH_API_BASE, CURSEFORGE_API_BASE, FABRIC_META_BASE, POLYMC_META_BASE,
 # MCSS_MAX_PLAYERS, MCSS_INSTANCE_PREFIX, MCSS_ACCOUNT_PREFIX,
 # MCSS_MAX_MEM_MB, MCSS_MIN_MEM_MB, TARGET_DIR, ASSUME_YES, and the
 # MODS/SUPPORTED_MODS/MOD_* arrays (populated by load_mods_config()).
@@ -120,6 +120,9 @@ export MCSS_REPO_RAW_URL="https://raw.githubusercontent.com/aradanmn/MinecraftSp
 export MODRINTH_API_BASE="${MODRINTH_API_BASE:-https://api.modrinth.com/v2}"
 export CURSEFORGE_API_BASE="${CURSEFORGE_API_BASE:-https://api.curseforge.com/v1}"
 export FABRIC_META_BASE="${FABRIC_META_BASE:-https://meta.fabricmc.net/v2}"
+# #275: PolyMC downloads Minecraft, LWJGL, intermediary and the Fabric loader
+# from its own metadata server; the installer only offers what is there.
+export POLYMC_META_BASE="${POLYMC_META_BASE:-https://meta.polymc.org/v1}"
 
 # GitHub repository information (modify these URLs to match your actual repository)
 readonly REPO_BASE_URL="${MCSS_REPO_RAW_URL}/modules"
