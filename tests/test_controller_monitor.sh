@@ -9,7 +9,7 @@ set -euo pipefail
 # Run: bash tests/test_controller_monitor.sh
 # =============================================================================
 
-readonly TEST_TOTAL=22
+readonly TEST_TOTAL=23
 
 # Find the repo root
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
@@ -329,6 +329,58 @@ PROCEOF
         _pass "T2.22 — MCSS-slot* proxy virtual excluded; only the physical pad eligible"
     else
         _fail "T2.22" "expected only the physical DS4, got $count line(s): '$result'"
+    fi
+}
+
+# =============================================================================
+# Test T2.23 (D2) — a pad that flaps remove→add faster than the old 500 ms
+# "debounce" window must still be re-ADDed, and must be in the returned
+# baseline. Called IN-PROCESS (not via $(...)): the old debounce map only ever
+# lived in the caller's command-substitution subshell, so this is the one call
+# shape under which it could engage — and when it did, it swallowed the ADD
+# while still returning the node as "known" (never spawned until re-unplugged).
+# =============================================================================
+test_t2_23() {
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    trap 'rm -rf "$tmpdir"' RETURN
+
+    cat > "$tmpdir/proc_input" <<'PROCEOF'
+I: Bus=0003 Vendor=054c Product=09cc Version=0111
+N: Name="Sony DualSense"
+P: Phys=usb-0000:00:14.0-1/input0
+S: Sysfs=/devices/pci0000:00/usb1/1-1/1-1:1.0/input/input700
+U: Uniq=dc:0c:2d:aa:bb:cc
+H: Handlers=event20 js1
+B: KEY=7fdb000000000000 0 0 0 0
+
+PROCEOF
+
+    local fifo="$tmpdir/splitscreen.fifo"
+    mkfifo "$fifo"
+    exec 4<>"$fifo"   # persistent O_RDWR fd: `read -t` bounds the read, not the open
+
+    # Two scans, both diffing against an EMPTY baseline (= the pad was
+    # removed and re-added between them), well inside 500 ms.
+    PROC_INPUT_DEVICES="$tmpdir/proc_input" SPLITSCREEN_FIFO="$fifo" \
+        _check_devices_changed docked "" > "$tmpdir/base1" 2>/dev/null
+    PROC_INPUT_DEVICES="$tmpdir/proc_input" SPLITSCREEN_FIFO="$fifo" \
+        _check_devices_changed docked "" > "$tmpdir/base2" 2>/dev/null
+
+    local expected="CONTROLLER_ADD /dev/input/event20 /dev/input/js1 054c 09cc dc:0c:2d:aa:bb:cc"
+    local l1="" l2="" ok=1
+    read -r -t 2 -u 4 l1 || true
+    read -r -t 2 -u 4 l2 || true
+    exec 4>&-
+    [[ "$l1" == "$expected" ]] || { echo "  first ADD: got '$l1'" >&2; ok=0; }
+    [[ "$l2" == "$expected" ]] || { echo "  second ADD (re-add inside 500 ms): got '$l2'" >&2; ok=0; }
+    grep -q '/dev/input/event20' "$tmpdir/base2" \
+        || { echo "  re-added node missing from returned baseline: '$(cat "$tmpdir/base2")'" >&2; ok=0; }
+
+    if (( ok )); then
+        _pass "T2.23 — fast remove→add re-emits CONTROLLER_ADD (no debounce) and stays in the baseline"
+    else
+        _fail "T2.23" "see stderr above"
     fi
 }
 
@@ -1118,6 +1170,7 @@ test_t2_19
 test_t2_20
 test_t2_21
 test_t2_22
+test_t2_23
 
 echo ""
 echo "$TESTS_PASSED/$TEST_TOTAL tests passed."
