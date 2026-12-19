@@ -57,13 +57,14 @@
 # SPLITSCREEN_DEBUG_LOG.
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.9 2026-12-19  #277: MCSS_GAME_X11 flag (OFF); both window flags now
+#                    carried across the nested re-exec (mcss_exec_env_string)
 #   v1.8 2026-12-16  MCSS_KWIN_WINDOW_DETECT flag (OFF): KWin-side window detect
 #   v1.7 2026-07-20  #70: mcss_detect_max_refresh + query refresh field (maxFps cap)
 #   v1.6 2026-07-19  #38 M1/PR2: MCSS_CONTROLLER_PROXY flag (OFF) + evsieve/
 #                    proxy-dir paths for controller_proxy.sh (dark)
 #   v1.5 2026-07-18  fix: MCSS_ACCOUNT_PREFIX default P → Player
 #   v1.4 2026-07-17  Fix #86: named MCSS_DISPLAY_PROBE_TIMEOUT_S constant
-#   v1.3 2026-07-15  #51/D17: mcss_query_displays — one display-output parser
 # =============================================================================
 
 # #50: the ONLY place the state-file default exists. Previously this fallback
@@ -218,6 +219,15 @@ if [[ -z "${_MCSS_CONSTANTS_LOCKED:-}" ]]; then
     # as KWin has the window. Default OFF (PRINCIPLES #2) until a real multi-player
     # run validates it; enable with MCSS_KWIN_WINDOW_DETECT=1 in the launch options.
     export MCSS_KWIN_WINDOW_DETECT="${MCSS_KWIN_WINDOW_DETECT:-0}"
+    # #277: the other way out of the Wayland-window problem above. With this on,
+    # the game is started WITHOUT WAYLAND_DISPLAY and with XDG_SESSION_TYPE=x11,
+    # so GLFW 3.4 opens an XWayland (X11) window. Every slot then takes the
+    # X11 path that was validated on hardware before 26.x: found by dex,
+    # placed by the override_redirect cycle (which forces a repaint, so no
+    # black tile), decorations stripped by _MOTIF_WM_HINTS. Default OFF
+    # (PRINCIPLES #2) until a real multi-player run validates it; enable with
+    # MCSS_GAME_X11=1 in the launch options.
+    export MCSS_GAME_X11="${MCSS_GAME_X11:-0}"
     # #70: cap each instance's maxFps to the host display refresh (convert
     # discarded frames into thermal/CPU headroom). Master switch ON by default;
     # set MCSS_CAP_FPS_TO_REFRESH=0 to keep the baked options.txt value.
@@ -759,6 +769,10 @@ mcss_exec_env_string() {
                                   # MCSS_RAW_BINDING, which is not itself in
                                   # this list but shares the same reasoning)
         MCSS_MODE
+        MCSS_KWIN_WINDOW_DETECT   # #277: launch-option flags must survive the
+        MCSS_GAME_X11             # re-exec into the nested session, or a flag
+                                  # set in Steam silently reads as its default
+                                  # inside the launcher that acts on it
         MCSS_CAP_FPS_TO_REFRESH   # #70: the maxFps-cap master switch must
                                   # survive the re-exec (spawn_instance reads it)
         MCSS_MAX_REFRESH_HZ       # #70: host-sampled display refresh — the nested

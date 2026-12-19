@@ -9,7 +9,7 @@ set -euo pipefail
 # Run: bash tests/test_instance_lifecycle.sh
 # =============================================================================
 
-readonly TEST_TOTAL=20
+readonly TEST_TOTAL=26
 
 # Fixture PIDs for the T4.5/T4.8 state files. teardown_instance sends
 # process-GROUP kills — kill -TERM "-${bwrap_pid}", then kill -KILL
@@ -611,6 +611,7 @@ _t4_kwin_poll() {   # $1 flag, $2 kwin answer (pid|none|unknown), $3 dex-after-k
         dex_set_name() { :; }
         _collect_slot_pids() { echo "$FIXTURE_JAVA_PID_1"; }
         kwin_positioner_available() { return 0; }
+        update_slot_state() { echo "$1 $2" >> "$tmpdir/state.writes"; }
         dex_search() {
             echo x >> "$tmpdir/dex.calls"
             [[ -f "$tmpdir/kwin.calls" && -n "$dex_wid" && "$1" == "--pid" ]] && echo "$dex_wid"
@@ -674,6 +675,132 @@ test_t4_21() {
     fi
 }
 
+
+# =============================================================================
+# T4.22-T4.27 — #277: the two ways out of the Wayland-window problem.
+# Mutation checks (each turns a case red):
+#   - MCSS_GAME_X11 ignored in _launcher_env_unsets / _launcher_env_core → T4.22
+#   - -u WAYLAND_DISPLAY or XDG_SESSION_TYPE=x11 added unconditionally     → T4.23
+#   - _poll_for_window does not record window_pid on a KWin-only match    → T4.24
+#   - window_pid recorded on the X11 (dex) branch too                     → T4.24
+#   - _get_pid_from_state ignores window_pid / drops the java fallback    → T4.25
+#   - _strip_wayland_decorations runs for an X11 window or with no pid    → T4.26
+#   - a noborder failure returned as a spawn failure                      → T4.26
+#   - window_pid missing from the state schema                            → T4.27
+# =============================================================================
+_t4_launch_cmds() {   # $1 flag → both builders' command strings, one per line
+    local flag="$1"
+    (
+        MCSS_GAME_X11="$flag"
+        MCSS_LAUNCHER_EXEC=/fake/PolyMC.AppImage BWRAP_CMD=bwrap \
+            _build_bwrap_command 2 "" "" 2>/dev/null
+        echo
+        MCSS_LAUNCHER_EXEC=/fake/PolyMC.AppImage _build_direct_command 1 2>/dev/null
+        echo
+    )
+}
+
+# T4.22 — MCSS_GAME_X11=1: both launch paths drop WAYLAND_DISPLAY and ask for
+# x11, as env(1) options/assignments BEFORE the launcher.
+test_t4_22() {
+    local out ok=1 line
+    out=$(_t4_launch_cmds 1)
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        [[ "$line" =~ (^|\ )env\ .*-u\ WAYLAND_DISPLAY\ .*XDG_SESSION_TYPE=x11\ .*PolyMC\.AppImage ]] || ok=0
+        [[ "$line" == *"-u ENABLE_GAMESCOPE_WSI"* ]] || ok=0
+    done <<< "$out"
+    if (( ok )) && [[ $(grep -c . <<< "$out") -eq 2 ]]; then
+        _pass "T4.22 — MCSS_GAME_X11=1: bwrap + direct launches unset WAYLAND_DISPLAY, set XDG_SESSION_TYPE=x11"
+    else
+        _fail "T4.22" "$out"
+    fi
+}
+
+# T4.23 — flag off (default): launch commands unchanged apart from the shared helper.
+test_t4_23() {
+    local out
+    out=$(_t4_launch_cmds 0)
+    if [[ "$out" != *WAYLAND_DISPLAY* && "$out" != *XDG_SESSION_TYPE* ]] \
+            && [[ $(grep -c -- "-u ENABLE_GAMESCOPE_WSI" <<< "$out") -eq 2 ]]; then
+        _pass "T4.23 — flag off: no WAYLAND_DISPLAY/XDG_SESSION_TYPE change, WSI unset kept on both paths"
+    else
+        _fail "T4.23" "$out"
+    fi
+}
+
+# T4.24 — a KWin-only (Wayland) match records the matched pid as window_pid; an
+# X11 match does not.
+test_t4_24() {
+    local t1 t2 out1 out2
+    t1=$(mktemp -d); t2=$(mktemp -d)
+    out1=$(_t4_kwin_poll "$t1" 1 "$FIXTURE_JAVA_PID_2" "") || true
+    out2=$(_t4_kwin_poll "$t2" 1 "$FIXTURE_JAVA_PID_2" "4242") || true
+    local w1 w2
+    w1=$(cat "$t1/state.writes" 2>/dev/null || true); w2=$(cat "$t2/state.writes" 2>/dev/null || true)
+    if [[ -z "$out1" && "$w1" == "1 {\"window_pid\": ${FIXTURE_JAVA_PID_2}}" ]] \
+            && [[ "$out2" == "4242" && -z "$w2" ]]; then
+        _pass "T4.24 — Wayland match stores window_pid; X11 match stores none"
+    else
+        _fail "T4.24" "wayland writes='$w1' x11 out='$out2' x11 writes='$w2'"
+    fi
+    rm -rf "$t1" "$t2"
+}
+
+# T4.25 — placement PID: window_pid wins, the java pid is the fallback.
+test_t4_25() {
+    local a b
+    a=$( get_window_pid() { echo "$FIXTURE_JAVA_PID_2"; }; get_java_pid() { echo "$FIXTURE_JAVA_PID_1"; }; _get_pid_from_state 1 )
+    b=$( get_window_pid() { echo ""; }; get_java_pid() { echo "$FIXTURE_JAVA_PID_1"; }; _get_pid_from_state 1 )
+    if [[ "$a" == "$FIXTURE_JAVA_PID_2" && "$b" == "$FIXTURE_JAVA_PID_1" ]]; then
+        _pass "T4.25 — _get_pid_from_state prefers window_pid, falls back to the java pid"
+    else
+        _fail "T4.25" "with window_pid='$a' without='$b'"
+    fi
+}
+
+# T4.26 — decorations are stripped via KWin only for a Wayland window with a
+# known window_pid, and a failure never fails the spawn.
+test_t4_26() {
+    local tmpdir; tmpdir=$(mktemp -d)
+    _t4_strip() {   # $1 wid, $2 window_pid, $3 noborder rc
+        (
+            WP="$2"; NB_RC="$3"
+            get_window_pid() { echo "$WP"; }
+            kwin_set_noborder() { echo "$1" >> "$tmpdir/noborder.calls"; return "$NB_RC"; }
+            _strip_wayland_decorations 3 "$1" 2>/dev/null
+        )
+    }
+    local rc_x11=0 rc_nopid=0 rc_wl=0 rc_fail=0
+    _t4_strip "4242" "$FIXTURE_JAVA_PID_3" 0 || rc_x11=$?
+    _t4_strip "" "" 0 || rc_nopid=$?
+    local before; before=$(cat "$tmpdir/noborder.calls" 2>/dev/null || true)
+    _t4_strip "" "$FIXTURE_JAVA_PID_3" 0 || rc_wl=$?
+    _t4_strip "" "$FIXTURE_JAVA_PID_3" 1 || rc_fail=$?
+    local calls; calls=$(cat "$tmpdir/noborder.calls" 2>/dev/null || true)
+    if [[ -z "$before" ]] && [[ "$calls" == "$FIXTURE_JAVA_PID_3"$'\n'"$FIXTURE_JAVA_PID_3" ]] \
+            && (( rc_x11 == 0 && rc_nopid == 0 && rc_wl == 0 && rc_fail == 0 )); then
+        _pass "T4.26 — KWin noBorder only for Wayland windows with a window_pid; failure is non-fatal"
+    else
+        _fail "T4.26" "before='$before' calls='$(tr '\n' ' ' <<< "$calls")' rc=$rc_x11/$rc_nopid/$rc_wl/$rc_fail"
+    fi
+    rm -rf "$tmpdir"
+}
+
+# T4.27 — a fresh state file has window_pid:null on every slot.
+test_t4_27() {
+    local tmpdir; tmpdir=$(mktemp -d)
+    local n
+    n=$( SPLITSCREEN_STATE="$tmpdir/s.json"; _ensure_state_file >/dev/null 2>&1
+         jq '[.slots[] | has("window_pid") and .window_pid == null] | map(select(.)) | length' "$tmpdir/s.json" 2>/dev/null )
+    if [[ "$n" == "4" ]]; then
+        _pass "T4.27 — state schema carries window_pid (null) for all four slots"
+    else
+        _fail "T4.27" "slots with window_pid:null = '$n'"
+    fi
+    rm -rf "$tmpdir"
+}
+
 test_t4_15
 test_t4_16
 test_t4_17
@@ -681,6 +808,12 @@ test_t4_18
 test_t4_19
 test_t4_20
 test_t4_21
+test_t4_22
+test_t4_23
+test_t4_24
+test_t4_25
+test_t4_26
+test_t4_27
 
 echo ""
 echo "$TESTS_PASSED/$TEST_TOTAL tests passed."

@@ -11,7 +11,7 @@ set -euo pipefail
 # Run: bash tests/test_runtime_context.sh
 # =============================================================================
 
-readonly TEST_TOTAL=30
+readonly TEST_TOTAL=33
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -27,7 +27,8 @@ unset N_SLOTS INSTANCES_DIR LAUNCHER_EXEC SPLITSCREEN_SCREEN_W SPLITSCREEN_SCREE
       MCSS_LAUNCHER_EXEC MCSS_SCREEN_W MCSS_SCREEN_H MCSS_MAX_PLAYERS \
       MCSS_STEAM_VENDOR_ID MCSS_STEAM_PRODUCT_ID MCSS_RAW_BINDING \
       XDG_CURRENT_DESKTOP KDE_FULL_SESSION MCSS_NESTED_SESSION \
-      MCSS_MAX_REFRESH_HZ MCSS_CAP_FPS_TO_REFRESH 2>/dev/null || true
+      MCSS_MAX_REFRESH_HZ MCSS_CAP_FPS_TO_REFRESH \
+      MCSS_KWIN_WINDOW_DETECT MCSS_GAME_X11 2>/dev/null || true
 
 TESTS_PASSED=0
 TESTS_FAILED=0
@@ -248,6 +249,23 @@ printf '#!/bin/bash\necho "DP-1 connected 1920x1080+0+0 (normal) 0mm x 0mm"\nech
 chmod +x "$_scratch/rbin/xrandr"
 out=$(env PATH="$_scratch/rbin:$PATH" XDG_CURRENT_DESKTOP=gamescope bash -c "set -euo pipefail; source '$RC_MODULE'; mcss_detect_max_refresh" 2>/dev/null)
 assert_equals "$out" "60" "T27b: gamescope xrandr 59.96* rounds to 60 (docked)" || true
+
+# --- T28-T30: #277 window flags survive the nested re-exec ------------------
+# The nested session is a FRESH process (env does not carry over); only what
+# mcss_exec_env_string emits reaches the launcher that acts on these flags.
+# Without them in the canonical list, MCSS_KWIN_WINDOW_DETECT=1 set in Steam's
+# launch options silently read as 0 inside the nested session.
+out=$(env MCSS_KWIN_WINDOW_DETECT=1 MCSS_GAME_X11=1 bash -c "set -euo pipefail; source '$RC_MODULE'; mcss_exec_env_string" 2>/dev/null)
+case " $out " in
+    *" MCSS_KWIN_WINDOW_DETECT=1 "*) assert_equals ok ok "T28: exec_env_string carries MCSS_KWIN_WINDOW_DETECT=1" || true ;;
+    *) assert_equals "$out" "(…MCSS_KWIN_WINDOW_DETECT=1…)" "T28: exec_env_string carries MCSS_KWIN_WINDOW_DETECT=1" || true ;;
+esac
+case " $out " in
+    *" MCSS_GAME_X11=1 "*) assert_equals ok ok "T29: exec_env_string carries MCSS_GAME_X11=1" || true ;;
+    *) assert_equals "$out" "(…MCSS_GAME_X11=1…)" "T29: exec_env_string carries MCSS_GAME_X11=1" || true ;;
+esac
+out=$(rc_run 'echo "$MCSS_GAME_X11 $MCSS_KWIN_WINDOW_DETECT"')
+assert_equals "$out" "0 0" "T30: MCSS_GAME_X11 and MCSS_KWIN_WINDOW_DETECT default OFF" || true
 
 # --- Summary ---
 echo ""
