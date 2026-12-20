@@ -627,8 +627,10 @@ test_t6_12() {
     name="mcss218root$$"
     mkdir -p "$tmpdir/$name/instances"
     local prefix="mcss218inst$$-"
-    cp "$(command -v sleep)" "$tmpdir/${prefix}1"
-    "$tmpdir/${prefix}1" 60 &
+    # The leftover is a bash loop whose own cmdline carries the prefix. Not a
+    # renamed copy of sleep: a multi-call coreutils binary picks its applet
+    # from argv[0] and would exit at once, so the guard would never fire.
+    bash -c "while :; do sleep 1; done; : ${prefix}1" &
     leftover=$!
     env SPLITSCREEN_DEBUG_LOG="$tmpdir/log" MCSS_LAUNCHER_ROOT="$tmpdir/$name" \
     MCSS_INSTANCE_PREFIX="$prefix" MCSS_GEOM_DIR="$tmpdir/geom" \
@@ -656,7 +658,7 @@ test_t6_12() {
             && grep -q "STARTUP GUARD: reap done" "$tmpdir/log" 2>/dev/null; then
         _pass "T6.12 — startup guard reaps the leftover without killing the launcher itself (#218)"
     else
-        _fail "T6.12" "result='$result' leftover-reaped=$reaped"
+        _fail "T6.12" "result='$result' leftover-reaped=$reaped log='$(tr '\n' '|' < "$tmpdir/log" 2>/dev/null)'"
     fi
     rm -rf "$tmpdir"
 }
