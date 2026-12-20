@@ -61,12 +61,12 @@ set -euo pipefail
 #   MCSS_LAUNCHER_ROOT — override launcher base dir (resolved by runtime_context.sh)
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.12 2026-12-20 #219: teardown guard keys on tracked pids/wid; reserve nulls wid
 #   v1.11 2026-12-19 #281: on-screen loading/error panel; PolyMC account check
 #   v1.10 2026-12-19 #282: Controlify re-assert via controlify_config.sh (4.x subfolder path)
 #   v1.9 2026-12-19  #277: X11 vs Wayland windows detected per slot (no flag);
 #                    window_pid + borderless-once for Wayland windows
 #   v1.8 2026-12-16  MCSS_KWIN_WINDOW_DETECT: _poll_for_window asks KWin (Wayland)
-#   v1.7 2026-07-20  #70: spawn_instance caps maxFps to host display refresh
 # =============================================================================
 
 # #45: instance prefix, account prefix, window-title prefix, slot count, and
@@ -1172,7 +1172,9 @@ spawn_instance() {
     fi
 
     # 4. Mark slot as active in state file (preliminary, bwrap_pid filled after launch)
-    update_slot_state "$slot" "{\"active\": true, \"event_node\": \"${event_node}\", \"js_node\": \"${js_node}\", \"pid\": null, \"bwrap_pid\": null}"
+    #    #219: wid/window_pid are nulled too, so a previous occupant's window is
+    #    never evaluated (watchdog, layout) against this new incarnation.
+    update_slot_state "$slot" "{\"active\": true, \"event_node\": \"${event_node}\", \"js_node\": \"${js_node}\", \"pid\": null, \"bwrap_pid\": null, \"wid\": null, \"window_pid\": null}"
 
     # 4.5 #281: put a panel in this player's screen area while the game starts,
     # or say why it can't. The account check catches the 2026-12-19 Deck case:
@@ -1359,17 +1361,24 @@ teardown_instance() {
         player_notice_close "$slot" 2>/dev/null || true
     fi
 
-    if ! slot_is_active "$slot"; then
-        echo "[teardown_instance] Slot $slot is not active, nothing to tear down" >&2
-        return 0
-    fi
-
-    echo "[teardown_instance] Tearing down slot $slot" >&2
-
     local bwrap_pid
     bwrap_pid=$(get_bwrap_pid "$slot")
     local java_pid
     java_pid=$(get_java_pid "$slot")
+    local wid
+    wid=$(get_window_id "$slot")
+
+    # #219: the guard is about what the slot still TRACKS, not the `active`
+    # flag. slot_free writes active:false and nulls identity only, so a freed
+    # slot can still carry a live bwrap_pid/pid and a stale wid. Skip only when
+    # nothing is tracked; otherwise kill and run the full reset write below
+    # (PRINCIPLES #5).
+    if ! slot_is_active "$slot" && [[ -z "$bwrap_pid" && -z "$java_pid" && -z "$wid" ]]; then
+        echo "[teardown_instance] Slot $slot is not active and tracks no process or window, nothing to tear down" >&2
+        return 0
+    fi
+
+    echo "[teardown_instance] Tearing down slot $slot (bwrap_pid=${bwrap_pid:-none} pid=${java_pid:-none} wid=${wid:-none})" >&2
 
     # bwrap_pid is the process-group leader (see spawn_instance / setsid), so the
     # whole bwrap→PolyMC→java tree shares PGID == bwrap_pid. Signalling the

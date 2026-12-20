@@ -9,7 +9,7 @@ set -euo pipefail
 # Run: bash tests/test_instance_lifecycle.sh
 # =============================================================================
 
-readonly TEST_TOTAL=25
+readonly TEST_TOTAL=27
 
 # Fixture PIDs for the T4.5/T4.8 state files. teardown_instance sends
 # process-GROUP kills — kill -TERM "-${bwrap_pid}", then kill -KILL
@@ -778,6 +778,72 @@ test_t4_26() {
     rm -rf "$tmpdir"
 }
 
+# =============================================================================
+# T4.27 — #219: spawn_instance's reserve write nulls wid/window_pid, so a
+# previous occupant's window is never evaluated against the new incarnation.
+# =============================================================================
+test_t4_27() {
+    local tmpdir; tmpdir=$(mktemp -d)
+    local state_file="$tmpdir/splitscreen_state.json"
+    SPLITSCREEN_STATE="$state_file"
+    MCSS_LAUNCHER_ROOT="$tmpdir"
+    jq -n '{mode:"docked", slots:{"2":{active:false, pid:null, bwrap_pid:null,
+           event_node:null, js_node:null, wid:77777, window_pid:88888}}}' > "$state_file"
+    local seen="$tmpdir/seen"
+    (
+        # The account check is the first call after the reserve write: record
+        # what the write left in state, then end this subshell (nothing launches).
+        _build_bwrap_command() { echo true; }
+        _build_direct_command() { echo true; }
+        _polymc_account_present() { jq -c '.slots["2"] | {wid, window_pid, active}' "$state_file" > "$seen"; exit 0; }
+        BWRAP_CMD="$(command -v true)" spawn_instance 2 /dev/input/event4 /dev/input/js1 >/dev/null 2>&1
+    ) || true
+    local got; got=$(cat "$seen" 2>/dev/null || echo "<reserve write not reached>")
+    if [[ "$got" == '{"wid":null,"window_pid":null,"active":true}' ]]; then
+        _pass "T4.27 — spawn_instance reserve write nulls a previous occupant's wid/window_pid (#219)"
+    else
+        _fail "T4.27" "slot 2 after reserve: $got"
+    fi
+    rm -rf "$tmpdir"
+}
+
+# =============================================================================
+# T4.28 — #219: an INACTIVE slot that still tracks a live process group (what
+# slot_free leaves behind) is torn down: the group is killed and the slot reset.
+# The victim is a setsid'd sleep this test starts (its own process group).
+# =============================================================================
+_t428_alive() {   # alive and not a zombie
+    local st
+    st=$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null) || return 1
+    [[ -n "$st" && "$st" != "Z" ]]
+}
+test_t4_28() {
+    local tmpdir; tmpdir=$(mktemp -d)
+    local state_file="$tmpdir/splitscreen_state.json"
+    local victim
+    victim=$( (setsid sleep 300 >/dev/null 2>&1 & echo $!) )
+    jq -n --argjson p "$victim" '{mode:"docked", slots:{"2":{active:false, pid:null,
+           bwrap_pid:$p, event_node:null, js_node:null, wid:12345, window_pid:null}}}' > "$state_file"
+    (
+        SPLITSCREEN_STATE="$state_file"
+        MCSS_GEOM_DIR="$tmpdir/geom"
+        proxy_stop_slot() { :; }
+        player_notice_close() { :; }
+        teardown_instance 2 >/dev/null 2>&1
+    ) || true
+    local _i alive=dead
+    for _i in 1 2 3 4 5 6 7 8 9 10; do _t428_alive "$victim" || break; sleep 0.2; done
+    _t428_alive "$victim" && alive=alive
+    local rec; rec=$(jq -c '.slots["2"] | {bwrap_pid, wid}' "$state_file")
+    kill -9 "$victim" 2>/dev/null || true
+    if [[ "$alive" == dead && "$rec" == '{"bwrap_pid":null,"wid":null}' ]]; then
+        _pass "T4.28 — inactive slot still tracking a live group is killed and reset (#219)"
+    else
+        _fail "T4.28" "victim=$alive state=$rec"
+    fi
+    rm -rf "$tmpdir"
+}
+
 test_t4_15
 test_t4_16
 test_t4_17
@@ -790,6 +856,8 @@ test_t4_23
 test_t4_24
 test_t4_25
 test_t4_26
+test_t4_27
+test_t4_28
 
 echo ""
 echo "$TESTS_PASSED/$TEST_TOTAL tests passed."
