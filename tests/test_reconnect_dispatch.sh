@@ -12,7 +12,7 @@ set -euo pipefail
 # is unchanged. Run: bash tests/test_reconnect_dispatch.sh
 # =============================================================================
 
-readonly TEST_TOTAL=15
+readonly TEST_TOTAL=18
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -166,10 +166,39 @@ test_on_slot_died_stops_and_frees() {
     local s2; s2=$(_slot true "aa:bb" true 999990)
     _seed "$(jq -n --argjson s2 "$s2" '{"2":$s2}')"
     _handle_msg "SLOT_DIED 2" >/dev/null 2>&1
-    assert_equals "$(_rec)" "stop:2 teardown:2" \
-        "flag on SLOT_DIED → proxy stopped then instance torn down"
+    assert_equals "$(_rec)" "teardown:2 stop:2" \
+        "flag on SLOT_DIED → instance torn down BEFORE the proxy stop + slot free (#219)"
     assert_equals "$(_get_slot_field 2 active false)" "false" \
         "flag on SLOT_DIED → slot hard-freed (active=false)"
+    _cleanup
+}
+
+# #219: the REAL teardown_instance (re-sourced in a subshell; the stub above
+# would hide the bug) must kill the tracked process group on SLOT_DIED with the
+# proxy flag on, and reset bwrap_pid/wid. The victim is a setsid'd sleep this
+# test starts (its own process group), so the group kill can hit nothing else.
+_t219_alive() {   # alive and not a zombie (a reparented child may linger as Z)
+    local st
+    st=$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null) || return 1
+    [[ -n "$st" && "$st" != "Z" ]]
+}
+test_on_slot_died_kills_real_tree() {
+    export MCSS_CONTROLLER_PROXY=1
+    local victim
+    victim=$( (setsid sleep 300 >/dev/null 2>&1 & echo $!) )
+    local s2
+    s2=$(_slot true "aa:bb" false -1 | jq -c --argjson p "$victim" '. + {bwrap_pid:$p, pid:$p, wid:12345}')
+    _seed "$(jq -n --argjson s2 "$s2" '{"2":$s2}')"
+    ( source "$REPO_ROOT/modules/instance_lifecycle.sh"
+      proxy_stop_slot() { return 0; }
+      _handle_msg "SLOT_DIED 2" ) >/dev/null 2>&1 || true
+    local alive="dead" _i
+    for _i in 1 2 3 4 5 6 7 8 9 10; do _t219_alive "$victim" || break; sleep 0.2; done
+    _t219_alive "$victim" && alive="alive"
+    assert_equals "$alive" "dead" "flag on SLOT_DIED → real teardown killed the tracked process group (#219)"
+    assert_equals "$(_get_slot_field 2 bwrap_pid null)" "null" "flag on SLOT_DIED → bwrap_pid reset (#219)"
+    assert_equals "$(_get_slot_field 2 wid null)" "null" "flag on SLOT_DIED → stale wid reset (#219)"
+    kill -9 "$victim" 2>/dev/null || true
     _cleanup
 }
 
@@ -183,6 +212,7 @@ run_all_tests() {
     test_on_remove_marks_abandoned
     test_off_remove_does_not_mark
     test_on_slot_died_stops_and_frees
+    test_on_slot_died_kills_real_tree
     echo ""
     echo "$TESTS_PASSED/$TEST_TOTAL tests passed."
     if (( TESTS_FAILED == 0 && TESTS_PASSED == TEST_TOTAL )); then exit 0; else exit 1; fi

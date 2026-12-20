@@ -51,12 +51,12 @@ set -euo pipefail
 #          `[orchestrator] ` prefix.
 #
 # Version history (one line per version; details live in git; max 6 lines):
+#   v1.13 2026-12-20 #219: SLOT_DIED tears down BEFORE slot_free (kill was skipped)
 #   v1.12 2026-12-19 #292: handheld→docked keeps 1 player + relaunch panel
 #   v1.11 2026-12-19 #290: _stop_monitors on hand-over; no CONTROLLER_ADD in handheld
 #   v1.10 2026-12-19 #229: display loss → 120 s grace, not instant teardown
 #   v1.9 2026-12-19  #286: no-controller stop shown on the #281 player panel
 #   v1.8 2026-08-02  #151-adjacent: one persistent FIFO fd (message-loss race)
-#   v1.7 2026-08-02  #151 fix: CONTROLLER_REMOVE quiesces proxy before release
 # =============================================================================
 
 # #45: slot count + screen dims are runtime_context-owned; sourcing it here is
@@ -645,13 +645,11 @@ _handle_msg() {
                 return 0
             fi
             echo "[orchestrator] SLOT_DIED for slot $slot — cleaning up" >&2
-            # #38 PR-c: a real player-leave (game window destroyed), NOT a
-            # reconnectable drop — stop the slot's evsieve proxy and hard-free its
-            # identity so slot_find_free can reissue the slot. Flag off → unchanged.
-            if [[ "${MCSS_CONTROLLER_PROXY:-0}" == "1" ]]; then
-                proxy_stop_slot "$slot" 2>/dev/null || true
-                slot_free "$slot" 2>/dev/null || true
-            fi
+            # #219: kill the process tree FIRST. slot_free writes active:false,
+            # and the old order (free, then teardown) made teardown_instance see
+            # an inactive slot and skip the kill: a hung JVM (Bug B, #14) leaked
+            # past cleanup() and the dead window's wid stayed in state for the
+            # slot's next occupant.
             local _td_log
             _td_log=$(mktemp "${TMPDIR:-/tmp}/teardown_slot${slot}_XXXXXX.log") || _td_log=""
             if [[ -n "$_td_log" ]]; then
@@ -660,6 +658,14 @@ _handle_msg() {
                 rm -f "$_td_log"
             else
                 teardown_instance "$slot" 2>&1 | sed 's/^/[orchestrator] /' >&2 || true
+            fi
+            # #38 PR-c: a real player-leave (game window destroyed), NOT a
+            # reconnectable drop — stop the slot's evsieve proxy and hard-free its
+            # identity so slot_find_free can reissue the slot. Flag off → unchanged.
+            # Both are idempotent, so running them after the teardown is free.
+            if [[ "${MCSS_CONTROLLER_PROXY:-0}" == "1" ]]; then
+                proxy_stop_slot "$slot" 2>/dev/null || true
+                slot_free "$slot" 2>/dev/null || true
             fi
             _reflow_layout || echo "[orchestrator] WARNING: post-SLOT_DIED reflow failed (slot $slot)" >&2
             ;;
