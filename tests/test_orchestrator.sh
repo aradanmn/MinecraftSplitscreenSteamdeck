@@ -36,7 +36,7 @@ set -euo pipefail
 # Run: bash tests/test_orchestrator.sh   (safe to run un-namespaced)
 # =============================================================================
 
-readonly TEST_TOTAL=10
+readonly TEST_TOTAL=11
 
 # Fixture PIDs for the mock state-file JSON below. teardown_instance (in
 # modules/instance_lifecycle.sh) sends process-GROUP kills — kill -TERM
@@ -127,6 +127,7 @@ export ORCHESTRATOR_EMPTY_EXIT_TICKS=2
 export ORCHESTRATOR_CONTROLLER_ACQUIRE_TIMEOUT_S=1
 export ORCHESTRATOR_UNDOCK_GRACE_S=120
 export ORCHESTRATOR_STOP_NOTICE_HOLD_S=0
+export ORCHESTRATOR_RELAUNCH_NOTICE_SLOT=2
 
 source "$REPO_ROOT/minecraftSplitscreen.sh"
 
@@ -377,6 +378,41 @@ test_t6_6() {
 }
 
 # =============================================================================
+# T6.11 — #292: a TV in a handheld session keeps one player + shows the panel
+# =============================================================================
+# Scott's choice (2026-12-19): P1 keeps playing full-screen on the TV, nobody is
+# spawned, mode stays handheld (so CONTROLLER_ADD stays ignored), and a strip
+# panel says "quit, then press Play again" to add players. Undock closes it.
+test_t6_11() {
+    local tmpdir out ok=1
+    tmpdir=$(mktemp -d)
+    trap 'rm -rf "$tmpdir"' RETURN
+    out=$(_t65_run "$tmpdir" '
+        _reflow_layout() { echo reflow >> "'"$tmpdir"'/calls"; }
+        player_notice_show() { echo "show $1 $2 $5 $6 $7" >> "'"$tmpdir"'/calls"; printf "%s" "$3" > "'"$tmpdir"'/text"; }
+        player_notice_close() { echo "close $1" >> "'"$tmpdir"'/calls"; }
+        _launch_slot() { echo spawn >> "'"$tmpdir"'/calls"; }
+        slot_claim() { echo spawn >> "'"$tmpdir"'/calls"; echo "SPAWN 2"; }
+        MCSS_SCREEN_W=1920; MCSS_SCREEN_H=1080
+        _ORCH_FLOW=handheld; _UNDOCK_PENDING_SINCE=""; _set_mode handheld
+        _handle_msg "DISPLAY_MODE_CHANGE docked"; echo "rc=$? mode=$MCSS_MODE file=$(jq -r .mode "$SPLITSCREEN_STATE")"
+        _handle_msg "CONTROLLER_ADD /dev/input/event90 /dev/input/js90 054c 09cc aa:bb:cc:dd:ee:ff"
+        echo "-- undock" >> "'"$tmpdir"'/calls"
+        _handle_msg "DISPLAY_MODE_CHANGE handheld"; echo "rc2=$?"')
+    [[ "$out" == $'rc=0 mode=handheld file=handheld\nrc2=0' ]] || { ok=0; echo "  out='$out'" >&2; }
+    local calls; calls=$(cat "$tmpdir/calls" 2>/dev/null)
+    [[ "$calls" == $'reflow\nshow 2 error 864 1920 216\n-- undock\nreflow\nclose 2' ]] \
+        || { ok=0; echo "  calls='$calls'" >&2; }
+    grep -q "press Play again" "$tmpdir/text" 2>/dev/null || { ok=0; echo "  panel text missing" >&2; }
+    [[ ! -f "$tmpdir/torn" ]] || { ok=0; echo "  something was torn down" >&2; }
+    if (( ok )); then
+        _pass "T6.11 — TV in a handheld session: P1 kept, nobody spawned, relaunch panel shown, closed on undock (#292)"
+    else
+        _fail "T6.11" "see stderr above"
+    fi
+}
+
+# =============================================================================
 # T6.10 — #290: CONTROLLER_ADD is ignored in handheld mode
 # =============================================================================
 test_t6_10() {
@@ -588,6 +624,7 @@ test_t6_7
 test_t6_8
 test_t6_9
 test_t6_10
+test_t6_11
 echo ""
 echo "$TESTS_PASSED/$TEST_TOTAL tests passed."
 
