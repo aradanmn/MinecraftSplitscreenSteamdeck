@@ -36,7 +36,7 @@ set -euo pipefail
 # Run: bash tests/test_orchestrator.sh   (safe to run un-namespaced)
 # =============================================================================
 
-readonly TEST_TOTAL=11
+readonly TEST_TOTAL=12
 
 # Fixture PIDs for the mock state-file JSON below. teardown_instance (in
 # modules/instance_lifecycle.sh) sends process-GROUP kills — kill -TERM
@@ -610,6 +610,60 @@ test_t6_9() {
 }
 
 # =============================================================================
+# T6.12 — #218: the STARTUP GUARD must not SIGKILL the launcher itself
+# =============================================================================
+# The launcher is deployed INSIDE the launcher root (…/PolyMC/minecraftSplitscreen.sh),
+# so a bare `pkill -9 -f "<root basename>"` matched its own cmdline (and Steam's
+# reaper) and killed the supervisor mid-reap. This runs launchFromPlasma in a
+# child bash whose own cmdline carries the root basename, forces the guard with a
+# throwaway process carrying the instance prefix, and checks that the child gets
+# past the guard AND that the guard really reaped the leftover.
+# Kill-safety: every pattern the guard pkills is unique to this test (PID-suffixed
+# root name and instance prefix), and the PID-list sweeps (_mcss_stale_tree_pids,
+# _mcss_nested_pids) and systemctl are stubbed, so no real process can be hit.
+test_t6_12() {
+    local tmpdir name leftover result
+    tmpdir=$(mktemp -d)
+    name="mcss218root$$"
+    mkdir -p "$tmpdir/$name/instances"
+    local prefix="mcss218inst$$-"
+    # The leftover is a bash loop whose own cmdline carries the prefix. Not a
+    # renamed copy of sleep: a multi-call coreutils binary picks its applet
+    # from argv[0] and would exit at once, so the guard would never fire.
+    bash -c "while :; do sleep 1; done; : ${prefix}1" &
+    leftover=$!
+    env SPLITSCREEN_DEBUG_LOG="$tmpdir/log" MCSS_LAUNCHER_ROOT="$tmpdir/$name" \
+    MCSS_INSTANCE_PREFIX="$prefix" MCSS_GEOM_DIR="$tmpdir/geom" \
+    MCSS_AUTOSTART_DIR="$tmpdir/autostart" T612_OUT="$tmpdir/out" \
+    T612_LAUNCHER="$REPO_ROOT/minecraftSplitscreen.sh" \
+    bash -c '
+        source "$T612_LAUNCHER" >/dev/null 2>&1
+        mcss_require_gamescope() { return 0; }
+        _mcss_stale_tree_pids() { return 0; }
+        _mcss_nested_pids() { return 0; }
+        systemctl() { return 0; }
+        _start_nested_plasma() { _NESTED_SESSION_PID=""; }
+        _restore_session_env() { return 0; }
+        _supervise_reap_nested_session() { return 0; }
+        rc=0; launchFromPlasma || rc=$?
+        echo "SURVIVED rc=$rc" > "$T612_OUT"
+    ' "$name" >/dev/null 2>&1 &
+    _wait_bounded $! 20 >/dev/null 2>&1 || true
+    local reaped=no
+    kill -0 "$leftover" 2>/dev/null || reaped=yes
+    kill -KILL "$leftover" 2>/dev/null || true
+    wait "$leftover" 2>/dev/null || true
+    result=$(cat "$tmpdir/out" 2>/dev/null || echo "<launcher died in the guard>")
+    if [[ "$result" == "SURVIVED rc=0" && "$reaped" == yes ]] \
+            && grep -q "STARTUP GUARD: reap done" "$tmpdir/log" 2>/dev/null; then
+        _pass "T6.12 — startup guard reaps the leftover without killing the launcher itself (#218)"
+    else
+        _fail "T6.12" "result='$result' leftover-reaped=$reaped log='$(tr '\n' '|' < "$tmpdir/log" 2>/dev/null)'"
+    fi
+    rm -rf "$tmpdir"
+}
+
+# =============================================================================
 # Run all tests
 # =============================================================================
 echo "=== orchestrator test suite ==="
@@ -625,6 +679,7 @@ test_t6_8
 test_t6_9
 test_t6_10
 test_t6_11
+test_t6_12
 echo ""
 echo "$TESTS_PASSED/$TEST_TOTAL tests passed."
 

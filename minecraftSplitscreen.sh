@@ -432,6 +432,13 @@ launchFromPlasma() {
     # unrelated 'latestUpdater' style cmdline). The launcher pattern derives
     # from the resolved root's basename (PolyMC or PrismLauncher), so a Prism
     # install reaps its own launcher instead of a hardcoded 'PolyMC'.
+    # #218 (review A1): there is NO bare `pkill -f "$_launcher_name"` pattern any
+    # more. This script is deployed INSIDE that root (…/PolyMC/minecraftSplitscreen.sh),
+    # so the bare name matched our own cmdline (and Steam's reaper for this shortcut)
+    # and SIGKILLed this supervisor mid-reap; `|| true` cannot help against SIGKILL.
+    # The two scoped patterns cover the whole instance tree: the bwrap leader matches
+    # `bwrap.*<root>`, and PolyMC (`-l <prefix>N`) and its JVM (natives path under
+    # instances/<prefix>N) both carry the instance prefix in argv. PRINCIPLES #7.
     local _launcher_name
     _launcher_name=$(basename "$MCSS_LAUNCHER_ROOT")
     local _g _name _pid _stale_tree
@@ -444,7 +451,6 @@ launchFromPlasma() {
         for _g in 1 2 3; do
             pkill -9 -f "$MCSS_INSTANCE_PREFIX" 2>/dev/null || true
             pkill -9 -f "bwrap.*$_launcher_name" 2>/dev/null || true
-            pkill -9 -f "$_launcher_name" 2>/dev/null || true
             # #26/#60: 'udevadm monitor' / inotifywait are our monitors' children and
             # can orphan past a parent-only kill; marked-only match spares system udev.
             for _name in startplasma-wayland kwin_wayland plasma_session baloo_file 'udevadm monitor' inotifywait; do
